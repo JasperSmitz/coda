@@ -543,8 +543,6 @@
   position: relative;
   /* Its own stacking context: the page glow sits behind the content. */
   isolation: isolate;
-  /* Clear of the top bar at scroll top. */
-  padding-top: var(--topbar-h);
   display: flex;
   flex-direction: column;
   min-width: 0;
@@ -561,10 +559,10 @@
    their offset parent: nothing between it and a list is positioned. */
 .main.page {
   display: block;
-  /* No padding of its own: a sticky child's `top` counts from the
-     scroller's padding edge, so padding here would push the tool row and
-     the letter index down by as much (docs/LESSONS.md). */
-  padding-top: 0;
+  /* No padding of its own (the clearance under the top bar is on
+     `.page-content`): a sticky child's `top` counts from the scroller's
+     padding edge, so padding here would push the tool row and the letter
+     index down by as much (docs/LESSONS.md). */
   overflow-x: hidden;
   overflow-y: auto;
   overscroll-behavior: contain;
