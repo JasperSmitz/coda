@@ -64,6 +64,27 @@ export const RepeatOneIcon = (p: IconProps) => (
     <path d="M11 10l1.5-1v6" strokeWidth={1.6} />
   </Icon>
 );
+/** Autoplay: an endless loop; Artist adds a small figure under it, Genre a small tag. */
+const AUTOPLAY_LOOP =
+  "M12 10c-1.8-2.4-3.4-3.5-5-3.5a3.5 3.5 0 0 0 0 7c1.6 0 3.2-1.1 5-3.5s3.4-3.5 5-3.5a3.5 3.5 0 0 1 0 7c-1.6 0-3.2-1.1-5-3.5z";
+export const AutoplayIcon = (p: IconProps) => (
+  <Icon {...p}>
+    <path d={AUTOPLAY_LOOP} transform="translate(0 2)" />
+  </Icon>
+);
+export const AutoplayArtistIcon = (p: IconProps) => (
+  <Icon {...p}>
+    <path d={AUTOPLAY_LOOP} transform="translate(0 -1.5)" />
+    <circle cx="12" cy="16.6" r="1.6" strokeWidth={1.5} />
+    <path d="M9.2 21.5a2.8 2.8 0 0 1 5.6 0" strokeWidth={1.5} />
+  </Icon>
+);
+export const AutoplayGenreIcon = (p: IconProps) => (
+  <Icon {...p}>
+    <path d={AUTOPLAY_LOOP} transform="translate(0 -1.5)" />
+    <path d="M9 16.2h3.6l2.4 2.65-2.4 2.65H9z" strokeWidth={1.5} />
+  </Icon>
+);
 export const VolumeIcon = (p: IconProps) => (
   <Icon {...p}>
     <path d="M4 9v6h4l5 4V5L8 9z" fill="currentColor" stroke="none" />

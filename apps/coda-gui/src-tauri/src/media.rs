@@ -535,6 +535,7 @@ mod tests {
             history_revision: 0,
             playing_context: None,
             mix: None,
+            autoplay: AutoplayDto::Off,
         }
     }
 

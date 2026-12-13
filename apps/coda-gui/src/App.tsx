@@ -235,6 +235,7 @@ export default function App() {
   });
   useShortcuts({
     volume: snapshot?.volume ?? 0,
+    autoplay: snapshot?.autoplay ?? "off",
     enabled: ready,
     started,
     onToggleQueue: toggleQueue,

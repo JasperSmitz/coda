@@ -174,11 +174,13 @@ impl Engine {
     fn set_music_dir(&mut self, dir: PathBuf, now: Instant) -> Vec<PlaybackCommand> {
         self.problems
             .retain(|p| !matches!(p.kind, ProblemKind::NoConfig | ProblemKind::Config));
+        // Scanning before the new (empty) library is checked against, so
+        // autoplay waits for its songs instead of finding none.
+        self.scan = ScanState::Scanning;
         // A new library generation: ids handed out before are stale.
         let commands = self.replace_library(Some(dir.clone()), now);
         // Queued local tracks are named by ids of the new library.
         self.sent_queue = None;
-        self.scan = ScanState::Scanning;
         self.rescan = Some(dir);
         self.notify("Scanning the new music folder", now);
         commands

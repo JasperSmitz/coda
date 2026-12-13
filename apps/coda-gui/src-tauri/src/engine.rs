@@ -224,6 +224,10 @@ pub struct Engine {
     mix_fetch_queue: Vec<(u64, coda_core::mix::navidrome::Fetch)>,
     /// The mixes file (`playMix` reads it).
     mixes_path: Option<PathBuf>,
+    // Autoplay (see [`autoplay`]).
+    autoplay: coda_core::mix::AutoplayMode,
+    /// What the last album or artist play left, while it owns the queue.
+    autoplay_seed: Option<coda_core::mix::AutoplaySeed>,
 }
 
 impl Engine {
@@ -283,6 +287,8 @@ impl Engine {
             mix_request: 0,
             mix_fetch_queue: Vec::new(),
             mixes_path: None,
+            autoplay: coda_core::mix::AutoplayMode::Off,
+            autoplay_seed: None,
         }
     }
 
@@ -352,6 +358,7 @@ impl Engine {
             session.volume,
         );
         let mut commands = resolve::dispatch(&mut self.player, self.client.as_ref(), commands);
+        self.restore_autoplay(session.autoplay, session.autoplay_seed);
         if let Some(notice) = restored.notice {
             self.notify(notice, now);
         }
@@ -454,6 +461,7 @@ impl Engine {
             } => {
                 let commands = self.play_tracks(tracks, start, shuffle, now);
                 if !commands.is_empty() {
+                    self.arm_autoplay(context.as_ref().and_then(autoplay::SeedPlay::of_context));
                     let context = context.and_then(|c| self.play_context(c));
                     self.played_context(context, now);
                     self.resume_at(seek_ms, seek_track);
@@ -483,8 +491,9 @@ impl Engine {
                 seek_track,
             } => {
                 let played = self.local_context(&context);
-                let commands = self.play_local(context, start, shuffle, now);
+                let commands = self.play_local(context.clone(), start, shuffle, now);
                 if !commands.is_empty() {
+                    self.arm_autoplay(autoplay::SeedPlay::of_local(&context));
                     self.played_context(played, now);
                     self.resume_at(seek_ms, seek_track);
                 }
@@ -499,6 +508,10 @@ impl Engine {
                 commands.extend(self.check_mix(now));
                 commands.extend(self.sync_visualizer());
                 return commands;
+            }
+            Intent::SetAutoplay { mode } => {
+                self.set_autoplay(mode.into(), now);
+                Vec::new()
             }
             Intent::SetVisualizerVisible { .. } | Intent::DismissNotice { .. } => Vec::new(),
         };
@@ -914,6 +927,8 @@ impl Engine {
         // The GUI's visualizer follows its views; nothing to restore.
         Session {
             mix: self.session_mix(),
+            autoplay: self.autoplay,
+            autoplay_seed: self.session_seed(),
             ..Session::from_player(&self.player)
         }
     }
@@ -1040,6 +1055,7 @@ impl Engine {
             history_revision: self.history.revision(),
             playing_context: self.playing_context(),
             mix: self.mix_dto(),
+            autoplay: self.autoplay.into(),
         }
     }
 
@@ -1549,7 +1565,7 @@ fn apply_startup<S: Sink>(engine: &mut Engine, io: &mut Io<S>, started: Startup,
     let commands = engine.start(sources, problem, restored, now);
     io.send(commands);
     engine.set_mixes_path(mixes.path);
-    engine.restore_mix(mixes.restored, now);
+    engine.restore_session_mix(mixes.restored, now);
     // The mixes file was rejected while reading the session's mix.
     if let Some(notice) = mixes.notice {
         engine.notify(notice, now);
@@ -1574,6 +1590,7 @@ pub use playlists::PlaylistMsg;
 pub use settings::SettingsChange;
 use settings::{ClientChange, apply_settings_io};
 
+mod autoplay;
 mod context;
 mod history;
 mod library;
@@ -1583,6 +1600,8 @@ pub use history::{HistoryMsg, MoodsRequest};
 use library::library_scan_options;
 pub(crate) use mix::{LoadedMix, ReadMix, read_saved_mix};
 
+#[cfg(test)]
+mod autoplay_tests;
 #[cfg(test)]
 mod mix_tests;
 #[cfg(test)]

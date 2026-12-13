@@ -42,7 +42,7 @@ import { Cover } from "../components/Cover";
 import { LyricsPanel } from "../components/LyricsPanel";
 import { ActiveMixLine } from "../components/MixParts";
 import { ArtistAlbumLine } from "../components/NameLink";
-import { RepeatButton, SeekBar, VolumeControl } from "../components/Player";
+import { AutoplayButton, RepeatButton, SeekBar, VolumeControl } from "../components/Player";
 import { Visualizer } from "../components/Visualizer";
 import {
   CloseIcon,
@@ -389,7 +389,14 @@ export function NowPlayingView({
                 <SeekBar
                   disabled={unavailable}
                   trailing={
-                    <RepeatButton repeat={snapshot.repeat} disabled={snapshot.phase !== "ready"} />
+                    <span className="seek-trailing">
+                      <RepeatButton repeat={snapshot.repeat} disabled={snapshot.phase !== "ready"} />
+                      <AutoplayButton
+                        autoplay={snapshot.autoplay}
+                        repeat={snapshot.repeat}
+                        disabled={snapshot.phase !== "ready"}
+                      />
+                    </span>
                   }
                 />
               </div>

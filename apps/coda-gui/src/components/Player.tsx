@@ -2,8 +2,8 @@
 // the bottom edge of the window, the page scrolling under it. Left the
 // playing cover (a click opens Now Playing windowed, App morphing this
 // cover into Now Playing's) and title / "artist · album"; in the middle
-// previous / play-pause / next over the timeline (repeat after the total
-// time); right a small visualizer, the volume, Queue and Full screen (Now
+// previous / play-pause / next over the timeline (repeat and autoplay
+// after the total time); right a small visualizer, the volume, Queue and Full screen (Now
 // Playing in full screen, `f`). Its background is the playing cover,
 // stretched across the strip and blurred under a wash of its tint as
 // much as that cover needs (`CoverGlow`), and it
@@ -19,7 +19,7 @@
 import { useRef, useState, type ReactNode } from "react";
 import { intent } from "../lib/ipc";
 import { formatTime } from "../lib/format";
-import type { Progress, Repeat, Snapshot } from "../lib/types";
+import type { Autoplay, Progress, Repeat, Snapshot } from "../lib/types";
 import { useMediaQuery, useVisualizerReadings } from "../hooks/useVisualizerReadings";
 import { useProgress } from "../state/store";
 import { useColourScope } from "../state/palettes";
@@ -29,6 +29,9 @@ import { ArtistAlbumLine } from "./NameLink";
 import { Slider } from "./Slider";
 import { Visualizer } from "./Visualizer";
 import {
+  AutoplayArtistIcon,
+  AutoplayGenreIcon,
+  AutoplayIcon,
   FullscreenIcon,
   NextIcon,
   PauseIcon,
@@ -134,7 +137,16 @@ export function Player({ snapshot, queueOpen, onToggleQueue, onOpenNowPlaying, o
         </div>
         <SeekBar
           disabled={unavailable || !playing}
-          trailing={<RepeatButton repeat={snapshot.repeat} disabled={snapshot.phase !== "ready"} />}
+          trailing={
+            <span className="seek-trailing">
+              <RepeatButton repeat={snapshot.repeat} disabled={snapshot.phase !== "ready"} />
+              <AutoplayButton
+                autoplay={snapshot.autoplay}
+                repeat={snapshot.repeat}
+                disabled={snapshot.phase !== "ready"}
+              />
+            </span>
+          }
         />
       </div>
 
@@ -185,6 +197,50 @@ export function RepeatButton({ repeat, disabled }: { repeat: Repeat; disabled: b
       title={`${label} (r)`}
     >
       {repeat === "one" ? <RepeatOneIcon /> : <RepeatIcon />}
+    </button>
+  );
+}
+
+/** The autoplay modes as Settings and the button name them. */
+export const AUTOPLAY_LABEL: Record<Autoplay, string> = {
+  off: "Autoplay off",
+  artist: "Autoplay by artist",
+  genre: "Autoplay by genre",
+};
+/** The cycle of the button and `a`: off → artist → genre → off. */
+export const AUTOPLAY_NEXT: Record<Autoplay, Autoplay> = { off: "artist", artist: "genre", genre: "off" };
+
+/** The autoplay toggle beside repeat: off (muted loop), artist (accent loop
+ * with a figure), genre (accent loop with a tag). Clicking cycles off →
+ * artist → genre (also `a`). While repeat is on, autoplay waits (the tooltip says so). */
+export function AutoplayButton({
+  autoplay,
+  repeat,
+  disabled,
+}: {
+  autoplay: Autoplay;
+  repeat: Repeat;
+  disabled: boolean;
+}) {
+  const next = AUTOPLAY_NEXT[autoplay];
+  const waits = autoplay !== "off" && repeat !== "off" ? " (waits for repeat off)" : "";
+  const label = `${AUTOPLAY_LABEL[autoplay]}${waits}; click for ${AUTOPLAY_LABEL[next].toLowerCase()}`;
+  const title = `${label} (a)`;
+  return (
+    <button
+      className={`icon-button autoplay-button ${autoplay !== "off" ? "is-active" : ""}`}
+      onClick={() => intent({ type: "setAutoplay", mode: next })}
+      disabled={disabled}
+      aria-label={label}
+      title={title}
+    >
+      {autoplay === "artist" ? (
+        <AutoplayArtistIcon />
+      ) : autoplay === "genre" ? (
+        <AutoplayGenreIcon />
+      ) : (
+        <AutoplayIcon />
+      )}
     </button>
   );
 }

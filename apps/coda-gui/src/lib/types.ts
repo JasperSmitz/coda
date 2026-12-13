@@ -57,6 +57,8 @@ export interface Lyrics {
 export type Phase = "starting" | "ready" | "shuttingDown";
 export type Status = "stopped" | "loading" | "playing" | "paused" | "unavailable";
 export type Repeat = "off" | "all" | "one";
+/** What continues the queue once an album or artist play runs out (`AutoplayDto`). */
+export type Autoplay = "off" | "artist" | "genre";
 
 export interface Scan {
   state: "noLibrary" | "scanning" | "finished" | "failed";
@@ -107,6 +109,8 @@ export interface Snapshot {
   playingContext: PlayingContext | null;
   /** The mix that owns the queue (or is loading its songs), if any. */
   mix: ActiveMix | null;
+  /** The autoplay setting. */
+  autoplay: Autoplay;
 }
 
 /** The active mix, for "Mix: <name>" (`ActiveMixDto`). */
@@ -116,6 +120,8 @@ export interface ActiveMix {
   id: string | null;
   /** Its songs are still being fetched (Navidrome): not playing yet. */
   loading: boolean;
+  /** An autoplay mix: its name ("Autoplay: …") is shown as it is. */
+  autoplay: boolean;
 }
 
 export interface Progress {
@@ -137,6 +143,8 @@ export type Intent =
   | { type: "seekBy"; seconds: number }
   | { type: "setVolume"; volume: number }
   | { type: "cycleRepeat" }
+  /** The autoplay setting; `off` ends a running autoplay mix. */
+  | { type: "setAutoplay"; mode: Autoplay }
   | { type: "playEntry"; key: string }
   | { type: "removeEntry"; key: string }
   | { type: "clearQueue" }

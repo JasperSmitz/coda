@@ -108,13 +108,23 @@ pub struct Startup {
 #[derive(Debug, Default)]
 pub struct Mixes {
     pub path: Option<PathBuf>,
-    /// The session's active mix: a saved one read again from the file
-    /// (`true`), or a quick mix's recipe (`false`). `None` when there was
-    /// none, or the saved mix is gone.
-    pub restored: Option<(Mix, bool)>,
+    /// The session's active mix. `None` when there was none, or the saved
+    /// mix is gone.
+    pub restored: Option<RestoredMix>,
     /// The mixes file was rejected while reading the session's mix: shown
     /// as a notice at startup.
     pub notice: Option<String>,
+}
+
+/// The session's active mix as startup read it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RestoredMix {
+    /// A saved mix, read again from the mixes file.
+    Saved(Mix),
+    /// A quick mix's recipe.
+    Quick(Mix),
+    /// An autoplay mix's recipe (it continues the restored queue).
+    Autoplay(Mix),
 }
 
 /// The session's mix as the engine resumes it: a saved mix is read again
@@ -125,15 +135,14 @@ pub struct Mixes {
 pub fn restore_mix(
     session: Option<SessionMix>,
     path: Option<&Path>,
-) -> (Option<(Mix, bool)>, Option<String>) {
+) -> (Option<RestoredMix>, Option<String>) {
     let mix = match session {
-        // Autoplay is not wired into the GUI yet (M13 slice 2), and it
-        // never saves one.
-        None | Some(SessionMix::Autoplay(_)) => None,
-        Some(SessionMix::Quick(mix)) => Some((mix, false)),
+        None => None,
+        Some(SessionMix::Autoplay(mix)) => Some(RestoredMix::Autoplay(mix)),
+        Some(SessionMix::Quick(mix)) => Some(RestoredMix::Quick(mix)),
         Some(SessionMix::Saved(id)) => match path.map(|p| crate::engine::read_saved_mix(p, &id)) {
             None => None,
-            Some(ReadMix::Found(mix)) => Some((mix, true)),
+            Some(ReadMix::Found(mix)) => Some(RestoredMix::Saved(mix)),
             Some(ReadMix::Gone) => {
                 tracing::info!("the saved mix of the session no longer exists");
                 None

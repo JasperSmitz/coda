@@ -3,7 +3,8 @@
 // GUI's own settings.toml, see state/accent), the music source (the Local | Navidrome switch,
 // Ctrl/Cmd+1/2, and its status), Library (Covers or List by default and
 // the screen to start on, settings.toml too, see state/libraryView and
-// state/startScreen), music folder (native picker), Navidrome
+// state/startScreen), Playback (autoplay, kept with the GUI's session
+// by the engine), music folder (native picker), Navidrome
 // server (test, save, disconnect; the lyrics index's status, Rebuild and
 // switch), cover art and scrobbling. Those after the accent are saved to
 // Coda's config.toml (shared with the TUI) and the keychain by the
@@ -12,6 +13,9 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent, type KeyboardEvent, type ReactNode } from "react";
 import { ServerFields, serverComplete } from "../components/ServerFields";
 import {
+  AutoplayArtistIcon,
+  AutoplayGenreIcon,
+  AutoplayIcon,
   GridIcon,
   HomeIcon,
   LibraryIcon,
@@ -27,10 +31,11 @@ import { chooseStartScreen, useStartScreen } from "../state/startScreen";
 import { HOUSE, MIN_ACCENT_CONTRAST, normalizeHex } from "../lib/accent";
 import { MUSIC } from "../lib/palette";
 import { isMacos } from "../lib/platform";
-import { errorText, lyricsIndexApi, onLyricsIndex, settingsApi } from "../lib/ipc";
+import { errorText, intent, lyricsIndexApi, onLyricsIndex, settingsApi } from "../lib/ipc";
 import { usePageScroller, useScroll } from "../hooks/useLayout";
 import type { Entry } from "../state/nav";
 import type {
+  Autoplay,
   LibraryView,
   LyricsIndexStatus,
   ServerInput,
@@ -111,6 +116,7 @@ export function PreferencesView({ entry, snapshot }: { entry: Entry; snapshot: S
             <AccentSection />
             <SourceSection snapshot={snapshot} />
             <LibrarySection />
+            <PlaybackSection snapshot={snapshot} />
             <MusicSection settings={settings} snapshot={snapshot} reload={reload} />
             <ServerSection settings={settings} snapshot={snapshot} reload={reload} />
             <OptionsSection settings={settings} reload={reload} />
@@ -451,6 +457,69 @@ function LibrarySection() {
       </p>
       {error && <p className="settings-status settings-status-error">{error}</p>}
       <StartScreenChoice />
+    </section>
+  );
+}
+
+const AUTOPLAY_MODES: { mode: Autoplay; label: string; icon: ReactNode }[] = [
+  { mode: "off", label: "Off", icon: <AutoplayIcon size={15} /> },
+  { mode: "artist", label: "Same artist", icon: <AutoplayArtistIcon size={15} /> },
+  { mode: "genre", label: "Same genres", icon: <AutoplayGenreIcon size={15} /> },
+];
+
+/**
+ * Autoplay (M13): the same setting as the player's button, applied at
+ * once by the engine and kept with the session.
+ */
+function PlaybackSection({ snapshot }: { snapshot: Snapshot }) {
+  const mode = snapshot.autoplay;
+  const ready = snapshot.phase === "ready";
+  const choose = (next: Autoplay) => {
+    if (ready && next !== mode) intent({ type: "setAutoplay", mode: next });
+  };
+  const onKeyDown = (e: KeyboardEvent) => {
+    const step = radioArrow(e);
+    if (step === 0) return;
+    // Not a seek (the global ←/→).
+    e.preventDefault();
+    e.stopPropagation();
+    const at = AUTOPLAY_MODES.findIndex((m) => m.mode === mode);
+    choose(AUTOPLAY_MODES[(at + step + AUTOPLAY_MODES.length) % AUTOPLAY_MODES.length].mode);
+    requestAnimationFrame(() =>
+      document.querySelector<HTMLElement>('.autoplay-switch [aria-checked="true"]')?.focus(),
+    );
+  };
+  return (
+    <section className="settings-section" aria-labelledby="settings-playback">
+      <h2 id="settings-playback">Playback</h2>
+      <p className="secondary" id="settings-autoplay">
+        Autoplay
+      </p>
+      <div
+        className="source-switch autoplay-switch"
+        role="radiogroup"
+        aria-labelledby="settings-autoplay"
+        onKeyDown={onKeyDown}
+      >
+        {AUTOPLAY_MODES.map(({ mode: kind, label, icon }) => (
+          <button
+            key={kind}
+            role="radio"
+            aria-checked={mode === kind}
+            tabIndex={mode === kind ? 0 : -1}
+            disabled={!ready}
+            className={`source-option ${mode === kind ? "is-active" : ""}`}
+            onClick={() => choose(kind)}
+          >
+            {icon}
+            <span>{label}</span>
+          </button>
+        ))}
+      </div>
+      <p className="secondary">
+        When an album or artist you played runs out, keep playing songs by the same artist or of
+        the same genres. Waits while repeat is on.
+      </p>
     </section>
   );
 }

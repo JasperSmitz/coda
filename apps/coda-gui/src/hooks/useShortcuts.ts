@@ -1,11 +1,13 @@
 // Global keyboard shortcuts (DESIGN.md), unless typing in a text field.
 // Space play/pause, n/p or Ctrl+→/← next/previous, ←/→ seek ∓5 s,
-// +/- volume, r repeat, q queue, f Now Playing (opening it also enters
+// +/- volume, r repeat, a autoplay (off → artist → genre), q queue, f Now Playing (opening it also enters
 // full screen, App's `openNowPlayingFullscreen`; closing it leaves a full
 // screen it entered, `useFullscreen`), l lyrics (Now Playing only).
 
 import { useEffect, useRef } from "react";
 import { intent } from "../lib/ipc";
+import type { Autoplay } from "../lib/types";
+import { AUTOPLAY_NEXT } from "../components/Player";
 
 const SEEK_STEP = 5;
 const VOLUME_STEP = 5;
@@ -22,6 +24,8 @@ export function isTyping(target: EventTarget | null): boolean {
 
 interface Options {
   volume: number;
+  /** The autoplay setting, which `a` cycles. */
+  autoplay: Autoplay;
   /** Playback intents work (started, playback available). */
   enabled: boolean;
   /** The engine accepts intents at all (not starting or quitting). */
@@ -34,6 +38,7 @@ interface Options {
 
 export function useShortcuts({
   volume,
+  autoplay,
   enabled,
   started,
   onToggleQueue,
@@ -43,19 +48,35 @@ export function useShortcuts({
   // Read through a ref so the listener is installed once.
   const state = useRef({
     volume,
+    autoplay,
     enabled,
     started,
     onToggleQueue,
     onToggleNowPlaying,
     onToggleLyrics,
   });
-  state.current = { volume, enabled, started, onToggleQueue, onToggleNowPlaying, onToggleLyrics };
+  state.current = {
+    volume,
+    autoplay,
+    enabled,
+    started,
+    onToggleQueue,
+    onToggleNowPlaying,
+    onToggleLyrics,
+  };
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.defaultPrevented || isTyping(e.target) || e.metaKey || e.altKey) return;
-      const { volume, enabled, started, onToggleQueue, onToggleNowPlaying, onToggleLyrics } =
-        state.current;
+      const {
+        volume,
+        autoplay,
+        enabled,
+        started,
+        onToggleQueue,
+        onToggleNowPlaying,
+        onToggleLyrics,
+      } = state.current;
       const ctrl = e.ctrlKey;
       let handled = true;
       if (ctrl) {
@@ -88,6 +109,9 @@ export function useShortcuts({
             break;
           case "r":
             if (started) intent({ type: "cycleRepeat" });
+            break;
+          case "a":
+            if (started) intent({ type: "setAutoplay", mode: AUTOPLAY_NEXT[autoplay] });
             break;
           case "q":
             onToggleQueue();

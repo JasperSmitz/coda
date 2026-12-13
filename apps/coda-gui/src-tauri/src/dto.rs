@@ -125,6 +125,18 @@ pub enum RepeatDto {
     One,
 }
 
+/// The autoplay setting (M13): what continues the queue once an album or
+/// artist play runs out. Sent back in `setAutoplay`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum AutoplayDto {
+    Off,
+    /// The same artist's other songs.
+    Artist,
+    /// Songs of the played genres.
+    Genre,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub enum ScanStateDto {
@@ -232,6 +244,8 @@ pub struct Snapshot {
     pub playing_context: Option<PlayingContextDto>,
     /// The mix that owns the queue (or is loading its songs), if any.
     pub mix: Option<ActiveMixDto>,
+    /// The autoplay setting.
+    pub autoplay: AutoplayDto,
 }
 
 /// The mix loading, if one is (`loading`; the mix that played goes on
@@ -245,6 +259,8 @@ pub struct ActiveMixDto {
     /// Its songs are still being fetched (Navidrome): not playing yet,
     /// and the mix that played (if any) goes on until it starts.
     pub loading: bool,
+    /// An autoplay mix: shown by its name as it is ("Autoplay: …").
+    pub autoplay: bool,
 }
 
 /// The library and Navidrome client generations (see `browse`).
@@ -343,6 +359,10 @@ pub enum Intent {
         volume: u8,
     },
     CycleRepeat,
+    /// The autoplay setting; `off` ends a running autoplay mix.
+    SetAutoplay {
+        mode: AutoplayDto,
+    },
     PlayEntry {
         key: String,
     },
@@ -557,6 +577,12 @@ mod tests {
             ),
             (json!({"type": "shuffleLibrary"}), Intent::ShuffleLibrary),
             (
+                json!({"type": "setAutoplay", "mode": "artist"}),
+                Intent::SetAutoplay {
+                    mode: AutoplayDto::Artist,
+                },
+            ),
+            (
                 json!({"type": "playLocal", "context": {"kind": "folder", "path": ["a"]}, "shuffle": true}),
                 Intent::PlayLocal {
                     context: crate::browse::dto::LocalContextDto::Folder {
@@ -623,7 +649,9 @@ mod tests {
                 name: "Prog".into(),
                 id: None,
                 loading: false,
+                autoplay: false,
             }),
+            autoplay: AutoplayDto::Genre,
         };
         let value = serde_json::to_value(&snapshot).unwrap();
         assert_eq!(value["browse"], json!({"library": 2, "server": 1}));
@@ -636,8 +664,9 @@ mod tests {
         assert_eq!(value["repeat"], "all");
         assert_eq!(
             value["mix"],
-            json!({"name": "Prog", "id": null, "loading": false})
+            json!({"name": "Prog", "id": null, "loading": false, "autoplay": false})
         );
+        assert_eq!(value["autoplay"], "genre");
         assert_eq!(value["scan"]["state"], "noLibrary");
         assert_eq!(value["navidrome"]["state"], "notConfigured");
         assert_eq!(value["problems"][0]["kind"], "mpvMissing");
@@ -650,7 +679,7 @@ mod tests {
             .keys()
             .map(String::as_str)
             .collect();
-        assert_eq!(keys.len(), 18, "{keys:?}");
+        assert_eq!(keys.len(), 19, "{keys:?}");
     }
 
     #[test]

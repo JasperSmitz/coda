@@ -1,11 +1,12 @@
 // Small pieces of the mixes UI: an ingredient's kind icon, its chip
-// (removable in the editor) and the "Mix: <name>" line that Now Playing
+// (removable in the editor) and the "Mix: <name>" line (an autoplay mix:
+// its own "Autoplay: <name>") that Now Playing
 // and the queue show while a mix is active. (Page headers offer "Add to
 // mix…" in their "…" menu: views/common.tsx `PageActions`.)
 
 import { activeMixLabel, describeIngredient, ingredientDetail, ingredientLabel } from "../lib/mixRecipe";
 import type { ActiveMix, Ingredient } from "../lib/types";
-import { AlbumIcon, ArtistIcon, CloseIcon, GenreIcon, MixIcon } from "./icons";
+import { AlbumIcon, ArtistIcon, AutoplayIcon, CloseIcon, GenreIcon, MixIcon } from "./icons";
 
 export function KindIcon({ kind, size = 13 }: { kind: Ingredient["kind"]; size?: number }) {
   switch (kind) {
@@ -52,7 +53,7 @@ export function IngredientChip({
   );
 }
 
-/** "Mix: <name>" (or "Quick mix: …"), dimmed with a pulsing dot while its songs load. */
+/** "Mix: <name>" (or "Quick mix: …"; an autoplay mix: "Autoplay: …"), dimmed with a pulsing dot while its songs load. */
 export function ActiveMixLine({ mix, className }: { mix: ActiveMix; className?: string }) {
   const label = activeMixLabel(mix);
   return (
@@ -60,7 +61,7 @@ export function ActiveMixLine({ mix, className }: { mix: ActiveMix; className?: 
       className={`active-mix ${mix.loading ? "is-loading" : ""} ${className ?? ""}`}
       title={mix.loading ? `${label} (loading its songs)` : label}
     >
-      <MixIcon size={14} />
+      {mix.autoplay ? <AutoplayIcon size={14} /> : <MixIcon size={14} />}
       <span className="active-mix-name">{label}</span>
       {mix.loading && (
         <span className="active-mix-loading">

@@ -125,8 +125,9 @@ export function defaultMixName(recipe: readonly Ingredient[]): string {
   return names.join(" + ");
 }
 
-/** "Mix: Prog" or "Quick mix: Prog + Yes". */
+/** "Mix: Prog" or "Quick mix: Prog + Yes"; an autoplay mix by its own name ("Autoplay: Yes"). */
 export function activeMixLabel(mix: ActiveMix): string {
+  if (mix.autoplay) return mix.name;
   return `${mix.id === null ? "Quick mix" : "Mix"}: ${mix.name}`;
 }
 

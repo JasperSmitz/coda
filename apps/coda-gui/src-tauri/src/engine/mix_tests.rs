@@ -39,7 +39,7 @@ fn library() -> Vec<Track> {
     tracks
 }
 
-fn sources(client: Option<Client>) -> Sources {
+pub(super) fn sources(client: Option<Client>) -> Sources {
     Sources {
         music_dir: Some(PathBuf::from("/m")),
         scrobble: false,
@@ -49,7 +49,7 @@ fn sources(client: Option<Client>) -> Sources {
     }
 }
 
-fn restored(tracks: Vec<Track>, current: Option<usize>) -> Restored {
+pub(super) fn restored(tracks: Vec<Track>, current: Option<usize>) -> Restored {
     Restored {
         session: Session {
             tracks,
@@ -84,14 +84,14 @@ fn genre(name: &str) -> IngredientDto {
     IngredientDto::Genre { name: name.into() }
 }
 
-fn loads(commands: &[PlaybackCommand]) -> usize {
+pub(super) fn loads(commands: &[PlaybackCommand]) -> usize {
     commands
         .iter()
         .filter(|c| matches!(c, PlaybackCommand::Load { .. }))
         .count()
 }
 
-fn queue_keys(engine: &mut Engine) -> Vec<String> {
+pub(super) fn queue_keys(engine: &mut Engine) -> Vec<String> {
     engine
         .full_snapshot()
         .queue
@@ -130,11 +130,11 @@ fn remote_ref(song: &str) -> TrackRef {
     }
 }
 
-fn has_notice(engine: &mut Engine, text: &str) -> bool {
+pub(super) fn has_notice(engine: &mut Engine, text: &str) -> bool {
     notices(engine).iter().any(|n| n == text)
 }
 
-fn notices(engine: &mut Engine) -> Vec<String> {
+pub(super) fn notices(engine: &mut Engine) -> Vec<String> {
     engine
         .full_snapshot()
         .notices
@@ -546,17 +546,21 @@ fn startup_reads_a_saved_mix_again_and_forgets_a_deleted_one() {
         }],
     )
     .unwrap();
-    use crate::bootstrap::restore_mix;
+    use crate::bootstrap::{RestoredMix, restore_mix};
     assert_eq!(
         restore_mix(Some(SessionMix::Quick(mix.clone())), None),
-        (Some((mix.clone(), false)), None)
+        (Some(RestoredMix::Quick(mix.clone())), None)
+    );
+    assert_eq!(
+        restore_mix(Some(SessionMix::Autoplay(mix.clone())), None),
+        (Some(RestoredMix::Autoplay(mix.clone())), None)
     );
     let saved = Some(SessionMix::Saved(mix.id.clone()));
     assert_eq!(restore_mix(saved.clone(), Some(&path)), (None, None));
     store::add(&path, mix.clone()).unwrap();
     assert_eq!(
         restore_mix(saved.clone(), Some(&path)),
-        (Some((mix.clone(), true)), None)
+        (Some(RestoredMix::Saved(mix.clone())), None)
     );
     assert_eq!(restore_mix(saved.clone(), None), (None, None));
     assert_eq!(restore_mix(None, Some(&path)), (None, None));
@@ -576,7 +580,7 @@ fn startup_reads_a_saved_mix_again_and_forgets_a_deleted_one() {
 
 // ----- Navidrome ---------------------------------------------------------------
 
-fn ok(body: Value) -> ResponseTemplate {
+pub(super) fn ok(body: Value) -> ResponseTemplate {
     let mut response = json!({ "status": "ok", "version": "1.16.1" });
     if let (Some(target), Value::Object(extra)) = (response.as_object_mut(), body) {
         target.extend(extra);
@@ -596,7 +600,7 @@ fn songs(prefix: &str, n: usize) -> Vec<Value> {
         .collect()
 }
 
-fn navidrome_client(server: &MockServer, user: &str) -> Client {
+pub(super) fn navidrome_client(server: &MockServer, user: &str) -> Client {
     Client::new(
         parse_base_url(&server.uri()).unwrap(),
         user.into(),
@@ -607,14 +611,14 @@ fn navidrome_client(server: &MockServer, user: &str) -> Client {
 
 /// The loop's mix arm in a test: spawn what the engine wants (as
 /// `drive_mixes` does) and apply the next fetch result.
-struct Arm {
+pub(super) struct Arm {
     fetched_tx: mpsc::UnboundedSender<MixFetched>,
     fetched_rx: mpsc::UnboundedReceiver<MixFetched>,
     loaded_tx: mpsc::UnboundedSender<LoadedMix>,
 }
 
 impl Arm {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         let (fetched_tx, fetched_rx) = mpsc::unbounded_channel();
         let (loaded_tx, _) = mpsc::unbounded_channel();
         Self {
@@ -624,11 +628,11 @@ impl Arm {
         }
     }
 
-    fn drive(&self, engine: &mut Engine) {
+    pub(super) fn drive(&self, engine: &mut Engine) {
         drive_mixes(engine, &self.fetched_tx, &self.loaded_tx, Instant::now());
     }
 
-    async fn next(&mut self, engine: &mut Engine) -> Vec<PlaybackCommand> {
+    pub(super) async fn next(&mut self, engine: &mut Engine) -> Vec<PlaybackCommand> {
         let (tag, fetched) = tokio::time::timeout(Duration::from_secs(10), self.fetched_rx.recv())
             .await
             .expect("a fetch result")
@@ -650,7 +654,7 @@ async fn genre_server() -> MockServer {
     server
 }
 
-fn navidrome_engine(client: Client) -> Engine {
+pub(super) fn navidrome_engine(client: Client) -> Engine {
     let mut engine = Engine::new(Arc::new(CoverService::new(None)));
     let mut sources = sources(Some(client));
     sources.music_dir = None;
@@ -1048,7 +1052,7 @@ async fn a_failed_fetch_is_tried_again_after_retry_after() {
 }
 
 /// Retries until the fetches of the mixes have no retry left.
-async fn retry_all(engine: &mut Engine, arm: &mut Arm) -> usize {
+pub(super) async fn retry_all(engine: &mut Engine, arm: &mut Arm) -> usize {
     let mut retries = 0;
     while let Some(at) = engine.mix_retry_at() {
         engine.mix_retry(at);
