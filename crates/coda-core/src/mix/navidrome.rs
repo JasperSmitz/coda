@@ -394,6 +394,22 @@ impl MixFetches {
                 .all(|&i| slot(i).is_none_or(|s| s.failures >= MAX_ATTEMPTS))
     }
 
+    /// Nothing more will come for `active`'s pools still to come: each has
+    /// answered, has no fetch in flight and has used its [`MAX_ATTEMPTS`]
+    /// (stricter than [`MixFetches::settled`], which only says the mix can
+    /// start). For autoplay, which decides on "no other songs" only then.
+    /// Never for another mix or after [`Finished::OtherServer`].
+    pub fn exhausted(&self, active: &ActiveMix) -> bool {
+        if self.other_server || active.mix().id != self.mix {
+            return false;
+        }
+        active.picker().pending().iter().all(|&i| {
+            self.slots
+                .get(i)
+                .is_none_or(|s| s.answered && s.in_flight.is_none() && s.failures >= MAX_ATTEMPTS)
+        })
+    }
+
     /// The ingredients whose songs never arrived because their fetches
     /// failed (left out of the mix until a retry succeeds).
     pub fn failed(&self, active: &ActiveMix) -> Vec<usize> {

@@ -23,8 +23,18 @@
 //! [`ActiveMix::wants_top_up`] after it applies events and intents, and
 //! dispatches the commands of a top-up (none unless it resumed playback)
 //! so the next track is announced again (ADR 0005).
+//!
+//! An **autoplay** mix ([`super::autoplay`]) *continues* the queue
+//! instead: it adopts the queue it is made on at once and never replaces
+//! it ([`ActiveMix::start`] does nothing), so its songs follow what
+//! played. Until one of its pools has a song outside the seed's played
+//! tracks it adds nothing ([`AutoplaySeed::check`] decides the
+//! fallback), and once it has, it empties the pools that hold only those
+//! tracks.
 
-use super::{Ingredient, Mix, Picker, SessionMix};
+use super::autoplay::{AutoplayCheck, AutoplayMode, AutoplaySeed, Ended, Played, Stage, State};
+use super::{Ingredient, Mix, Picker, SessionMix, local};
+use crate::library::Library;
 use crate::model::Track;
 use crate::player::{Player, PlayerCommand};
 use crate::queue::{MAX_QUEUE_LEN, Placement, Rng};
@@ -75,6 +85,8 @@ pub struct ActiveMix {
     /// The queue context when it was made: replaced before the mix
     /// starts, the mix has ended without playing.
     created_context: u64,
+    /// An autoplay mix: what it needs to decide its fallback.
+    autoplay: Option<State>,
 }
 
 impl ActiveMix {
@@ -90,7 +102,166 @@ impl ActiveMix {
             picker,
             queue_context: None,
             created_context: player.queue_context(),
+            autoplay: None,
         }
+    }
+
+    /// An autoplay mix restored with the session
+    /// ([`SessionMix::Autoplay`]): it continues `player`'s queue as it is
+    /// (adopting it at once) and tops it up like any mix. `picker` holds
+    /// one pool per ingredient, as for [`ActiveMix::new`] (or will, as
+    /// they are resolved). With the restored `seed` (of the same source),
+    /// the seed's played tracks are held back again and the mix decides
+    /// again, as a new one does ([`AutoplaySeed::check`]; an artist's mix
+    /// keeps the seed's genres as its fallback), so a mix saved before its
+    /// songs arrived never queues the album again. Without one, it plays
+    /// on as it is. A new autoplay mix comes from [`AutoplaySeed`].
+    ///
+    /// [`AutoplaySeed`]: super::AutoplaySeed
+    /// [`AutoplaySeed::check`]: super::AutoplaySeed::check
+    pub fn continuing(
+        mix: Mix,
+        mut picker: Picker,
+        seed: Option<&AutoplaySeed>,
+        player: &Player,
+    ) -> Self {
+        let state = match seed {
+            Some(seed) if *seed.source() == mix.source => seed.restored_state(&mix),
+            _ => State {
+                played: Played::default(),
+                stage: Stage::Confirmed,
+                resolved: None,
+            },
+        };
+        picker.mark_recent(&state.played.order);
+        Self::autoplay(mix, picker, state, player)
+    }
+
+    /// An autoplay mix with `state`, owning `player`'s queue at once.
+    pub(super) fn autoplay(mix: Mix, picker: Picker, state: State, player: &Player) -> Self {
+        let context = player.queue_context();
+        Self {
+            mix,
+            saved: false,
+            picker,
+            queue_context: Some(context),
+            created_context: context,
+            autoplay: Some(state),
+        }
+    }
+
+    /// An autoplay mix (it continues the queue; saved as
+    /// [`SessionMix::Autoplay`]).
+    pub fn is_autoplay(&self) -> bool {
+        self.autoplay.is_some()
+    }
+
+    /// Setting the autoplay mode to `mode` ends this mix: an autoplay mix
+    /// when Autoplay is switched off (decision 9; the songs it queued
+    /// stay). The frontend then drops it (and its fetches).
+    pub fn ended_by(&self, mode: AutoplayMode) -> bool {
+        self.is_autoplay() && mode == AutoplayMode::Off
+    }
+
+    /// An undecided autoplay mix with a song outside the seed's played
+    /// tracks is decided; a decided one empties the pools that hold only
+    /// played tracks ([`Picker::drop_played_only`]). Nothing for any other
+    /// mix.
+    fn settle_autoplay(&mut self) {
+        let Some(state) = &mut self.autoplay else {
+            return;
+        };
+        if matches!(state.stage, Stage::Undecided { .. })
+            && self.picker.has_song_outside(&state.played.set)
+        {
+            state.stage = Stage::Confirmed;
+        }
+        if matches!(state.stage, Stage::Confirmed) {
+            self.picker.drop_played_only(&state.played.set);
+        }
+    }
+
+    /// For an autoplay mix, after its pools changed; `exhausted`: no pool
+    /// still to come will arrive (see [`AutoplaySeed::check`], the entry
+    /// point). Once some pool has a song outside the seed's played tracks,
+    /// it plays on ([`AutoplayCheck::Continue`]); until then it adds
+    /// nothing, and once exhausted without one it gives way to its
+    /// fallback ([`AutoplayCheck::Fallback`]) or ends
+    /// ([`AutoplayCheck::NoSongs`], or [`AutoplayCheck::Unreachable`] when
+    /// some pool never arrived). An ended mix keeps that answer (a
+    /// fallback is made anew each time) and never tops up. Always
+    /// `Continue` for any other mix, or once it no longer owns the queue.
+    ///
+    /// [`AutoplaySeed::check`]: super::AutoplaySeed::check
+    pub(super) fn autoplay_check(&mut self, exhausted: bool, player: &Player) -> AutoplayCheck {
+        let confirmed = |a: &Self| {
+            a.autoplay
+                .as_ref()
+                .is_none_or(|state| matches!(state.stage, Stage::Confirmed))
+        };
+        // Cheap once decided: called after every batch.
+        if !self.owns_queue(player) || confirmed(self) {
+            return AutoplayCheck::Continue;
+        }
+        self.settle_autoplay();
+        let Some(state) = &mut self.autoplay else {
+            return AutoplayCheck::Continue;
+        };
+        let ended = match &state.stage {
+            Stage::Confirmed => return AutoplayCheck::Continue,
+            Stage::Ended(ended) => ended.clone(),
+            Stage::Undecided { .. } if !exhausted => return AutoplayCheck::Continue,
+            Stage::Undecided { fallback } => {
+                let ended = match fallback {
+                    Some(mix) => Ended::Fallback(mix.clone()),
+                    None if !self.picker.is_ready() => Ended::Unreachable,
+                    None => Ended::NoSongs,
+                };
+                state.stage = Stage::Ended(ended.clone());
+                ended
+            }
+        };
+        match ended {
+            Ended::Fallback(mix) => AutoplayCheck::Fallback(Box::new(super::autoplay::waiting(
+                mix,
+                state.played.clone(),
+                None,
+                player,
+            ))),
+            Ended::NoSongs => AutoplayCheck::NoSongs,
+            Ended::Unreachable => AutoplayCheck::Unreachable,
+        }
+    }
+
+    /// For an undecided local autoplay mix: sets every pool from
+    /// `library` when some pool is still to come or the library changed
+    /// size since they were set (the scan went on). Nothing for any other
+    /// mix.
+    pub(super) fn resolve_local_pools(&mut self, library: &Library) {
+        let Some(state) = &mut self.autoplay else {
+            return;
+        };
+        let size = library.len();
+        let stale = !self.picker.is_ready() || state.resolved != Some(size);
+        if !matches!(state.stage, Stage::Undecided { .. }) || !stale {
+            return;
+        }
+        for (i, ingredient) in self.mix.ingredients.iter().enumerate() {
+            self.picker.set_pool(i, local::pool(library, ingredient));
+        }
+        state.resolved = Some(size);
+    }
+
+    /// An autoplay mix that adds nothing: it has not yet found a song
+    /// outside the seed's played tracks, or it has ended.
+    fn holds_back(&self) -> bool {
+        self.autoplay
+            .as_ref()
+            .is_some_and(|state| match state.stage {
+                Stage::Confirmed => false,
+                Stage::Ended(_) => true,
+                Stage::Undecided { .. } => !self.picker.has_song_outside(&state.played.set),
+            })
     }
 
     pub fn mix(&self) -> &Mix {
@@ -121,7 +292,8 @@ impl ActiveMix {
     }
 
     /// Replaces the queue with [`START_TRACKS`] songs and plays the first;
-    /// the mix then owns the queue. Refused once the mix has ended
+    /// the mix then owns the queue. An autoplay mix already owns the queue
+    /// it continues: nothing is done (`Ok` without commands). Refused once the mix has ended
     /// ([`StartError::Ended`]: the queue was replaced since it was made, or
     /// since it started). On an error the queue and the picker are as they
     /// were (only `rng` has moved on).
@@ -132,6 +304,11 @@ impl ActiveMix {
     ) -> Result<Vec<PlayerCommand>, StartError> {
         if self.has_ended(player) {
             return Err(StartError::Ended);
+        }
+        if self.is_autoplay() {
+            // It continues the queue it adopted: nothing to replace, and
+            // its top-up adds its songs.
+            return Ok(Vec::new());
         }
         let picker = self.picker.clone();
         let tracks = self.picker.next(START_TRACKS, rng);
@@ -175,16 +352,18 @@ impl ActiveMix {
 
     /// How many songs to add now: [`TOP_UP_TRACKS`] when the mix owns the
     /// queue and [`TOP_UP_WHEN_REMAINING`] or fewer entries follow the
-    /// current one; else `None`.
+    /// current one; else `None`. Also `None` for an autoplay mix that has
+    /// no song outside the seed's played tracks yet, or has ended.
     pub fn wants_top_up(&self, player: &Player) -> Option<usize> {
         let low = player.queue().remaining_after_current() <= TOP_UP_WHEN_REMAINING;
-        (self.owns_queue(player) && low).then_some(TOP_UP_TRACKS)
+        (self.owns_queue(player) && low && !self.holds_back()).then_some(TOP_UP_TRACKS)
     }
 
     /// Adds the songs [`ActiveMix::wants_top_up`] asks for from the
     /// picker ([`ActiveMix::append`]). The caller dispatches the commands
     /// (none unless playback resumed) so the next track is announced.
     pub fn top_up(&mut self, player: &mut Player, rng: &mut Rng) -> Appended {
+        self.settle_autoplay();
         match self.wants_top_up(player) {
             Some(n) => {
                 let tracks = self.picker.next(n, rng);
@@ -223,7 +402,9 @@ impl ActiveMix {
 
     /// What the session saves for this mix.
     pub fn session(&self) -> SessionMix {
-        if self.saved {
+        if self.is_autoplay() {
+            SessionMix::Autoplay(self.mix.clone())
+        } else if self.saved {
             SessionMix::Saved(self.mix.id.clone())
         } else {
             SessionMix::Quick(self.mix.clone())

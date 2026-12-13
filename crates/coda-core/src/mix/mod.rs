@@ -15,11 +15,14 @@
 //!   and [`navidrome::MixFetches`], which tracks a playing mix's fetches.
 //! - [`ActiveMix`]: the mix that owns the queue, and its top-up.
 //! - [`Marks`]: rows marked for a quick mix (the TUI).
+//! - [`autoplay`]: the queue continued by a mix seeded from the album or
+//!   artist that played ([`AutoplaySeed`], [`AutoplayMode`]).
 //!
 //! A Navidrome mix records its server as [`crate::navidrome::server_id`]
 //! (a hash): no URLs or credentials are stored.
 
 mod active;
+pub mod autoplay;
 pub mod local;
 mod marks;
 pub mod navidrome;
@@ -33,6 +36,7 @@ use serde::{Deserialize, Serialize};
 pub use active::{
     ActiveMix, Appended, START_TRACKS, StartError, TOP_UP_TRACKS, TOP_UP_WHEN_REMAINING,
 };
+pub use autoplay::{AutoplayCheck, AutoplayError, AutoplayMode, AutoplayPools, AutoplaySeed};
 pub use marks::{Marks, Toggled, default_name};
 pub use picker::{MAX_RECENT_WINDOW, Picker};
 
@@ -286,11 +290,13 @@ impl Mix {
 
 /// The active mix as the session saves it (decision 7): a saved mix by its
 /// id (read again from the mixes file on restore), a quick mix by its
-/// recipe, since it is saved nowhere else.
+/// recipe, since it is saved nowhere else, and so an autoplay mix (never
+/// in the mixes file), restored with [`ActiveMix::continuing`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SessionMix {
     Saved(MixId),
     Quick(Mix),
+    Autoplay(Mix),
 }
 
 /// "No songs for genre Jazz, artist Yes": the ingredients that found no
@@ -416,12 +422,13 @@ pub(crate) fn mix_from_value(value: serde_json::Value) -> Option<Mix> {
     .ok()
 }
 
-/// [`SessionMix`] as the session file holds it: `{"saved": "<id>"}` or
-/// `{"quick": <mix>}`.
+/// [`SessionMix`] as the session file holds it: `{"saved": "<id>"}`,
+/// `{"quick": <mix>}` or `{"autoplay": <mix>}`.
 pub(crate) fn session_mix_to_value(mix: &SessionMix) -> serde_json::Value {
     match mix {
         SessionMix::Saved(id) => serde_json::json!({ "saved": id.as_str() }),
         SessionMix::Quick(mix) => serde_json::json!({ "quick": MixFileOut::of(mix) }),
+        SessionMix::Autoplay(mix) => serde_json::json!({ "autoplay": MixFileOut::of(mix) }),
     }
 }
 
@@ -436,9 +443,133 @@ pub(crate) fn session_mix_from_value(value: serde_json::Value) -> Option<Session
     if let Some(serde_json::Value::String(id)) = map.remove("saved") {
         return MixId::parse(&id).map(SessionMix::Saved);
     }
+    if let Some(value) = map.remove("autoplay") {
+        return mix_from_value(value).map(SessionMix::Autoplay);
+    }
     map.remove("quick")
         .and_then(mix_from_value)
         .map(SessionMix::Quick)
+}
+
+/// An [`AutoplaySeed`] as the session file holds it: its source, artist
+/// (name and Navidrome id), genres, played tracks (as the queue's
+/// sources) and whether it is spent for good (written only then, so a
+/// restored seed that found nothing never retries; one that could not
+/// reach the server tries again after a restart). Its queue context is not saved: a
+/// restored seed [adopts](AutoplaySeed::adopt) the restored queue.
+#[derive(Debug, Serialize)]
+struct SeedFileOut<'a> {
+    source: SourceFile,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    artist: Option<ArtistFile<'a>>,
+    genres: Vec<&'a str>,
+    played: Vec<crate::session::SourceFile>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    spent: bool,
+}
+
+#[derive(Debug, Serialize)]
+struct ArtistFile<'a> {
+    name: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    id: Option<&'a str>,
+}
+
+/// Read leniently: a field that is unusable drops only itself (an
+/// unusable played track only that track); the seed as a whole is then
+/// checked like a new one.
+#[derive(Debug, Deserialize)]
+struct SeedFileIn {
+    source: SourceFile,
+    #[serde(default)]
+    artist: Option<serde_json::Value>,
+    #[serde(default)]
+    genres: Vec<serde_json::Value>,
+    #[serde(default)]
+    played: Vec<serde_json::Value>,
+    /// Anything but `true` is not spent.
+    #[serde(default)]
+    spent: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ArtistFileIn {
+    name: String,
+    #[serde(default)]
+    id: Option<String>,
+}
+
+pub(crate) fn seed_to_value(seed: &AutoplaySeed) -> serde_json::Value {
+    let source = match seed.source() {
+        MixSource::Local => SourceFile::Local,
+        MixSource::Navidrome { server } => SourceFile::Navidrome {
+            server: server.clone(),
+        },
+    };
+    let artist = match seed.artist_ingredient() {
+        Some(Ingredient::Artist { name, id }) => Some(ArtistFile {
+            name,
+            id: id.as_deref(),
+        }),
+        _ => None,
+    };
+    let genres = seed
+        .genres()
+        .iter()
+        .filter_map(|g| match g {
+            Ingredient::Genre { name } => Some(name.as_str()),
+            _ => None,
+        })
+        .collect();
+    let played = seed
+        .played()
+        .iter()
+        .filter_map(crate::session::SourceFile::of)
+        .collect();
+    serde_json::to_value(SeedFileOut {
+        source,
+        artist,
+        genres,
+        played,
+        spent: seed.spent_for_good(),
+    })
+    .unwrap_or(serde_json::Value::Null)
+}
+
+/// An [`AutoplaySeed`] from untrusted JSON, not yet owning any queue;
+/// `None` if unusable. The whole `played` array is read (the file's size
+/// cap bounds it); at most [`autoplay::MAX_SEED_TRACKS`] of its entries
+/// are converted and kept.
+pub(crate) fn seed_from_value(value: serde_json::Value) -> Option<AutoplaySeed> {
+    let file: SeedFileIn = serde_json::from_value(value).ok()?;
+    let source = match file.source {
+        SourceFile::Local => MixSource::Local,
+        SourceFile::Navidrome { server } => MixSource::Navidrome { server },
+    };
+    let artist = file
+        .artist
+        .and_then(|value| serde_json::from_value::<ArtistFileIn>(value).ok())
+        .map(|a| Ingredient::Artist {
+            name: a.name,
+            id: a.id,
+        });
+    let genres = file
+        .genres
+        .into_iter()
+        .filter_map(|value| match value {
+            serde_json::Value::String(name) => Some(Ingredient::Genre { name }),
+            _ => None,
+        })
+        .collect();
+    let played = file
+        .played
+        .into_iter()
+        .filter_map(|value| serde_json::from_value::<crate::session::SourceFile>(value).ok())
+        .filter_map(crate::session::SourceFile::into_source)
+        .take(autoplay::MAX_SEED_TRACKS)
+        .collect();
+    let spent = file.spent == Some(serde_json::Value::Bool(true));
+    AutoplaySeed::from_parts(source, artist, genres, played, spent)
 }
 
 #[cfg(test)]

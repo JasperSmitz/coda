@@ -10,12 +10,15 @@ use coda_core::mix::navidrome::{
     MixFetches, RETRY_AFTER, ResolveError,
 };
 use coda_core::mix::{ActiveMix, Ingredient, Mix, MixSource, Picker, StartError, no_songs_message};
+use coda_core::mix::{AutoplayCheck, AutoplayMode, AutoplayPools, AutoplaySeed};
+use coda_core::model::{Track, TrackMetadata};
 use coda_core::navidrome::api::RANDOM_SONGS_SIZE;
 use coda_core::navidrome::browse::MAX_CONCURRENT_FETCHES;
 use coda_core::navidrome::client::parse_base_url;
 use coda_core::navidrome::{Client, Password, server_id};
-use coda_core::player::Player;
+use coda_core::player::{Player, RepeatMode};
 use coda_core::queue::Rng;
+use coda_core::session::{self, Session};
 use serde_json::{Value, json};
 use tokio::sync::{Semaphore, mpsc};
 use wiremock::matchers::{method, path, query_param};
@@ -1314,4 +1317,258 @@ async fn dropping_the_coordinator_stops_its_fetches() {
         other.finish(done, &mut active, &player, Instant::now()),
         Finished::Stale
     );
+}
+
+/// Autoplay (M13): an album's artist has no other album, so once its
+/// songs arrive the seed's genre plays instead, fetched through a new
+/// coordinator, and it continues the queue rather than replacing it.
+#[tokio::test]
+async fn autoplay_falls_back_to_the_genres_once_the_artist_has_arrived() {
+    let (server, client) = server().await;
+    Mock::given(method("GET"))
+        .and(path("/rest/getArtist"))
+        .and(query_param("id", "ar-yes"))
+        .respond_with(artist_reply("ar-yes", &["fragile"]))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/rest/getAlbum"))
+        .and(query_param("id", "fragile"))
+        .respond_with(album_reply("fragile", 3))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/rest/getRandomSongs"))
+        .and(query_param("genre", "Prog Rock"))
+        .respond_with(random_reply("prog", 30))
+        .mount(&server)
+        .await;
+    // The album that played, as the browser queued it.
+    let played: Vec<Track> = (0..3)
+        .map(|i| {
+            let mut track = Track::navidrome(
+                format!("fragile-{i}"),
+                TrackMetadata {
+                    title: Some(format!("Song {i}")),
+                    artist: Some("Yes".into()),
+                    album: Some("fragile".into()),
+                    genres: vec!["Prog Rock".into()],
+                    ..TrackMetadata::default()
+                },
+            );
+            track.artist_id = Some("ar-yes".into());
+            track
+        })
+        .collect();
+    let mut player = Player::new();
+    player.play_context(played.clone(), 0);
+    let source = MixSource::Navidrome {
+        server: server_id(&client),
+    };
+    let mut seed = AutoplaySeed::album(source, &played, &player).unwrap();
+    player.play_next();
+    player.play_next();
+    assert!(seed.is_due(AutoplayMode::Artist, None, None, &player));
+    let mut active = seed
+        .start_navidrome(AutoplayMode::Artist, &client, &player)
+        .unwrap();
+    let mut fetches = MixFetches::new(active.mix(), &client).unwrap();
+    let now = Instant::now();
+    let finished = run_due(&client, &mut active, &mut fetches, &player, now).await;
+    assert_eq!(finished, [Finished::Pool { index: 0, songs: 3 }]);
+    assert_eq!(active.wants_top_up(&player), None, "only the album");
+    let pools = AutoplayPools::Navidrome(&fetches);
+    let AutoplayCheck::Fallback(fallback) = seed.check(&mut active, pools, &player) else {
+        panic!("the genre plays instead");
+    };
+    let mut active = *fallback;
+    assert_eq!(active.mix().ingredients, [genre("Prog Rock")]);
+    let mut fetches = MixFetches::new(active.mix(), &client).unwrap();
+    let finished = run_due(&client, &mut active, &mut fetches, &player, now).await;
+    assert_eq!(
+        finished,
+        [Finished::Pool {
+            index: 0,
+            songs: 30
+        }]
+    );
+    assert!(matches!(
+        seed.check(&mut active, AutoplayPools::Navidrome(&fetches), &player),
+        AutoplayCheck::Continue
+    ));
+    let appended = active.top_up(&mut player, &mut Rng::from_seed(1));
+    assert_eq!(appended.added, 20);
+    let queue = player.queue();
+    assert_eq!(queue.len(), 23, "the album, then the genre's songs");
+    assert_eq!(queue.entries()[0].track.source, played[0].source);
+    assert_eq!(requests(&server, "getRandomSongs").await, 1);
+}
+
+/// A Navidrome album play of three songs (`fragile-<i>`, genres Prog Rock
+/// and Jazz) at its last entry, and its seed.
+fn autoplay_album(client: &Client) -> (Vec<Track>, Player, AutoplaySeed) {
+    let played: Vec<Track> = (0..3)
+        .map(|i| {
+            Track::navidrome(
+                format!("fragile-{i}"),
+                TrackMetadata {
+                    title: Some(format!("Song {i}")),
+                    artist: Some("Yes".into()),
+                    album: Some("fragile".into()),
+                    genres: vec!["Prog Rock".into(), "Jazz".into()],
+                    ..TrackMetadata::default()
+                },
+            )
+        })
+        .collect();
+    let mut player = Player::new();
+    player.play_context(played.clone(), 2);
+    let source = MixSource::Navidrome {
+        server: server_id(client),
+    };
+    let seed = AutoplaySeed::album(source, &played, &player).unwrap();
+    (played, player, seed)
+}
+
+/// Autoplay waits for a failed pool's retries before it decides: one genre
+/// holds only the album that played, the other fails once and comes back
+/// on its retry.
+#[tokio::test]
+async fn autoplay_waits_for_a_failed_pool_to_be_retried() {
+    let (server, client) = server().await;
+    Mock::given(method("GET"))
+        .and(path("/rest/getRandomSongs"))
+        .and(query_param("genre", "Prog Rock"))
+        .respond_with(random_reply("fragile", 3))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/rest/getRandomSongs"))
+        .and(query_param("genre", "Jazz"))
+        .respond_with(ResponseTemplate::new(500))
+        .up_to_n_times(1)
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/rest/getRandomSongs"))
+        .and(query_param("genre", "Jazz"))
+        .respond_with(random_reply("jazz", 10))
+        .mount(&server)
+        .await;
+    let (played, mut player, mut seed) = autoplay_album(&client);
+    let mut active = seed
+        .start_navidrome(AutoplayMode::Genre, &client, &player)
+        .unwrap();
+    let mut fetches = MixFetches::new(active.mix(), &client).unwrap();
+    let now = Instant::now();
+    let finished = run_due(&client, &mut active, &mut fetches, &player, now).await;
+    assert_eq!(
+        finished,
+        [
+            Finished::Pool { index: 0, songs: 3 },
+            Finished::Failed { index: 1 }
+        ]
+    );
+    assert!(fetches.settled(&active), "could start, yet");
+    assert!(!fetches.exhausted(&active), "Jazz has attempts left");
+    assert!(matches!(
+        seed.check(&mut active, AutoplayPools::Navidrome(&fetches), &player),
+        AutoplayCheck::Continue
+    ));
+    assert!(!seed.is_spent());
+    assert_eq!(active.wants_top_up(&player), None, "only the album so far");
+    // The retry brings Jazz.
+    let later = now + RETRY_AFTER;
+    let finished = run_due(&client, &mut active, &mut fetches, &player, later).await;
+    assert_eq!(
+        finished,
+        [Finished::Pool {
+            index: 1,
+            songs: 10
+        }]
+    );
+    assert!(matches!(
+        seed.check(&mut active, AutoplayPools::Navidrome(&fetches), &player),
+        AutoplayCheck::Continue
+    ));
+    let appended = active.top_up(&mut player, &mut Rng::from_seed(3));
+    assert_eq!(appended.added, 20);
+    let played: Vec<_> = played.iter().map(|t| t.source.clone()).collect();
+    assert!(
+        player.queue().entries()[3..]
+            .iter()
+            .all(|e| !played.contains(&e.track.source)),
+        "the album never comes back"
+    );
+}
+
+/// An outage is not "no other songs": every fetch failing ends autoplay
+/// as unreachable, once the attempts are used.
+#[tokio::test]
+async fn autoplay_that_cannot_reach_the_server_says_so() {
+    let (server, client) = server().await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(500))
+        .mount(&server)
+        .await;
+    let (_, player, mut seed) = autoplay_album(&client);
+    let mut active = seed
+        .start_navidrome(AutoplayMode::Genre, &client, &player)
+        .unwrap();
+    let mut fetches = MixFetches::new(active.mix(), &client).unwrap();
+    let mut now = Instant::now();
+    for attempt in 1..=MAX_ATTEMPTS {
+        let finished = run_due(&client, &mut active, &mut fetches, &player, now).await;
+        assert_eq!(
+            finished,
+            [Finished::Failed { index: 0 }, Finished::Failed { index: 1 }]
+        );
+        let check = seed.check(&mut active, AutoplayPools::Navidrome(&fetches), &player);
+        if attempt < MAX_ATTEMPTS {
+            assert!(matches!(check, AutoplayCheck::Continue), "{attempt}");
+            assert!(!seed.is_spent());
+        } else {
+            assert!(matches!(check, AutoplayCheck::Unreachable));
+        }
+        now += RETRY_AFTER;
+    }
+    assert!(seed.is_spent());
+    assert!(!seed.is_due(AutoplayMode::Genre, None, None, &player));
+    // Only until a restart: the session does not save it spent, so the
+    // album's autoplay tries again once the server may be back.
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("state.json");
+    let saved = Session {
+        autoplay_seed: Some(seed.clone()),
+        ..Session::from_player(&player)
+    };
+    session::save(&path, &saved).unwrap();
+    let (restored, _) = session::load(&path);
+    let mut restored = restored.autoplay_seed.unwrap();
+    assert!(!restored.is_spent());
+    let mut player = Player::new();
+    player.restore(saved.tracks, saved.current, RepeatMode::Off, 50);
+    restored.adopt(&player);
+    assert!(restored.is_due(AutoplayMode::Genre, None, None, &player));
+    // Spent for good (here: another account) is saved spent.
+    let (_, player, mut seed) = autoplay_album(&client);
+    assert_eq!(
+        seed.start_navidrome(
+            AutoplayMode::Genre,
+            &client_for(&server, "other", Duration::from_secs(5)),
+            &player
+        )
+        .unwrap_err(),
+        coda_core::mix::AutoplayError::OtherSource
+    );
+    session::save(
+        &path,
+        &Session {
+            autoplay_seed: Some(seed),
+            ..Session::default()
+        },
+    )
+    .unwrap();
+    assert!(session::load(&path).0.autoplay_seed.unwrap().is_spent());
 }

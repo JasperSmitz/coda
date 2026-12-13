@@ -1,5 +1,6 @@
 //! Session persistence: the queue, its current entry, the volume, the
-//! repeat mode and whether the visualizer is shown, saved as versioned JSON in `$XDG_STATE_HOME/coda/state.json`
+//! repeat mode, whether the visualizer is shown, the active mix and
+//! autoplay (its mode and pending seed), saved as versioned JSON in `$XDG_STATE_HOME/coda/state.json`
 //! (see [`crate::config::session_file_path`]).
 //!
 //! The file holds track sources (local paths and opaque Navidrome song
@@ -23,7 +24,10 @@ use serde::de::{Deserializer, IgnoredAny, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize};
 
 use crate::fsio::{quarantine, read_bounded, write_atomic};
-use crate::mix::{SessionMix, session_mix_from_value, session_mix_to_value};
+use crate::mix::{
+    AutoplayMode, AutoplaySeed, SessionMix, seed_from_value, seed_to_value, session_mix_from_value,
+    session_mix_to_value,
+};
 use crate::model::{MAX_METADATA_CHARS, Track, TrackMetadata, TrackSource};
 use crate::player::{DEFAULT_VOLUME, MAX_VOLUME, Player, RepeatMode};
 
@@ -48,6 +52,12 @@ pub struct Session {
     pub visualizer: bool,
     /// The mix that owns the queue, if any (the frontend fills it in).
     pub mix: Option<SessionMix>,
+    /// The autoplay setting (the frontend fills it in).
+    pub autoplay: AutoplayMode,
+    /// The autoplay seed, saved only while it owns the queue (the frontend
+    /// fills it in). Restored without a queue context: the frontend
+    /// [adopts](AutoplaySeed::adopt) the restored queue.
+    pub autoplay_seed: Option<AutoplaySeed>,
 }
 
 impl Default for Session {
@@ -59,13 +69,15 @@ impl Default for Session {
             tracks: Vec::new(),
             visualizer: false,
             mix: None,
+            autoplay: AutoplayMode::Off,
+            autoplay_seed: None,
         }
     }
 }
 
 impl Session {
     /// A snapshot of what `player` would restore to, with the visualizer
-    /// off and no mix (the application sets them).
+    /// off, no mix, autoplay off and no seed (the application sets them).
     pub fn from_player(player: &Player) -> Self {
         let queue = player.queue();
         Self {
@@ -75,6 +87,8 @@ impl Session {
             tracks: queue.entries().iter().map(|e| e.track.clone()).collect(),
             visualizer: false,
             mix: None,
+            autoplay: AutoplayMode::Off,
+            autoplay_seed: None,
         }
     }
 }
@@ -166,6 +180,18 @@ struct FileV1Out {
     /// like `visualizer`: written only when a mix is active.
     #[serde(skip_serializing_if = "Option::is_none")]
     mix: Option<serde_json::Value>,
+    /// The autoplay mode. Added after version 1 shipped, like `visualizer`:
+    /// written only when not off.
+    #[serde(skip_serializing_if = "is_off")]
+    autoplay: AutoplayMode,
+    /// The pending autoplay seed. Added after version 1 shipped, like
+    /// `mix`: written only when there is one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    autoplay_seed: Option<serde_json::Value>,
+}
+
+fn is_off(mode: &AutoplayMode) -> bool {
+    *mode == AutoplayMode::Off
 }
 
 #[derive(Debug, Deserialize)]
@@ -180,6 +206,12 @@ struct FileV1In {
     /// as a plain queue), never the session.
     #[serde(default)]
     mix: Option<serde_json::Value>,
+    /// Read leniently: an unknown mode is off.
+    #[serde(default)]
+    autoplay: Option<serde_json::Value>,
+    /// Read leniently, like `mix`: an unusable seed is dropped.
+    #[serde(default)]
+    autoplay_seed: Option<serde_json::Value>,
 }
 
 /// A display preference: anything but `true` is off, rather than making
@@ -280,11 +312,40 @@ enum RepeatFile {
     One,
 }
 
+/// A track's source as the file holds it: `{"local": "<path>"}` or
+/// `{"navidrome": "<song id>"}`. Also the autoplay seed's played tracks.
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
-enum SourceFile {
+pub(crate) enum SourceFile {
     Local(String),
     Navidrome(String),
+}
+
+impl SourceFile {
+    /// `None` for a source that cannot be represented (a non-UTF-8 path,
+    /// which mpv could not open either).
+    pub(crate) fn of(source: &TrackSource) -> Option<Self> {
+        Some(match source {
+            TrackSource::Local { path } => Self::Local(path.to_str()?.to_owned()),
+            TrackSource::Navidrome { song_id } => Self::Navidrome(song_id.clone()),
+        })
+    }
+
+    /// The source, checked as untrusted input: an absolute local path of
+    /// at most [`MAX_PATH_BYTES`] without NUL, or a usable song id.
+    pub(crate) fn into_source(self) -> Option<TrackSource> {
+        match self {
+            Self::Local(path) => {
+                let valid = path.len() <= MAX_PATH_BYTES
+                    && !path.contains('\0')
+                    && Path::new(&path).is_absolute();
+                valid.then(|| TrackSource::Local {
+                    path: PathBuf::from(path),
+                })
+            }
+            Self::Navidrome(id) => valid_id(&id).then_some(TrackSource::Navidrome { song_id: id }),
+        }
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -342,12 +403,8 @@ impl EntryFile {
     /// `None` for a track that cannot be represented (a non-UTF-8 path,
     /// which mpv could not open either).
     fn from_track(track: &Track) -> Option<Self> {
-        let source = match &track.source {
-            TrackSource::Local { path } => SourceFile::Local(path.to_str()?.to_owned()),
-            TrackSource::Navidrome { song_id } => SourceFile::Navidrome(song_id.clone()),
-        };
         Some(Self {
-            source,
+            source: SourceFile::of(&track.source)?,
             title: Some(track.title.clone()),
             artist: track.artist.clone(),
             album: track.album.clone(),
@@ -377,29 +434,21 @@ impl EntryFile {
             genres: self.genres,
             year: None,
         };
-        match self.source {
-            SourceFile::Local(path) => {
-                let valid = path.len() <= MAX_PATH_BYTES
-                    && !path.contains('\0')
-                    && Path::new(&path).is_absolute();
-                valid.then(|| Track::local(PathBuf::from(path), metadata))
-            }
-            SourceFile::Navidrome(id) => {
-                let valid = valid_id(&id);
+        match self.source.into_source()? {
+            TrackSource::Local { path } => Some(Track::local(path, metadata)),
+            TrackSource::Navidrome { song_id } => {
                 // An invalid cover id is dropped (no art), not the entry.
                 let cover_art = match self.cover_art {
                     Some(cover) => Some(cover).filter(|c| valid_id(c)),
-                    None => Some(id.clone()),
+                    None => Some(song_id.clone()),
                 };
-                valid.then(|| {
-                    Track::navidrome(
-                        id,
-                        TrackMetadata {
-                            cover_art,
-                            ..metadata
-                        },
-                    )
-                })
+                Some(Track::navidrome(
+                    song_id,
+                    TrackMetadata {
+                        cover_art,
+                        ..metadata
+                    },
+                ))
             }
         }
     }
@@ -430,6 +479,8 @@ fn encode(session: &Session) -> serde_json::Result<Vec<u8>> {
         queue,
         visualizer: session.visualizer,
         mix: session.mix.as_ref().map(session_mix_to_value),
+        autoplay: session.autoplay,
+        autoplay_seed: session.autoplay_seed.as_ref().map(seed_to_value),
     })
 }
 
@@ -465,6 +516,17 @@ fn decode(bytes: &[u8]) -> Result<(Session, usize), String> {
                 tracing::warn!("saved active mix unusable; the queue plays as a plain queue");
             }
             mix
+        }),
+        autoplay: file
+            .autoplay
+            .and_then(|value| serde_json::from_value(value).ok())
+            .unwrap_or_default(),
+        autoplay_seed: file.autoplay_seed.and_then(|value| {
+            let seed = seed_from_value(value);
+            if seed.is_none() {
+                tracing::warn!("saved autoplay seed unusable; dropped");
+            }
+            seed
         }),
     };
     let skipped = total - session.tracks.len();
@@ -610,6 +672,8 @@ mod tests {
             ],
             visualizer: true,
             mix: None,
+            autoplay: AutoplayMode::Off,
+            autoplay_seed: None,
         }
     }
 
@@ -802,6 +866,152 @@ mod tests {
             assert_eq!(session.mix, None, "{value}");
             assert_eq!(session.tracks.len(), 1, "{value}");
         }
+    }
+
+    #[test]
+    fn autoplay_is_optional_within_version_1_and_read_leniently() {
+        use crate::mix::{Ingredient, Mix, MixSource};
+        // Off and no seed (an older file, or autoplay unused): left out.
+        let json = String::from_utf8(encode(&sample()).unwrap()).unwrap();
+        assert!(!json.contains("autoplay"), "{json}");
+        let old = br#"{"version":1,"volume":50,"repeat":"off","current":null,"queue":[]}"#;
+        let (session, _) = decode(old).unwrap();
+        assert_eq!(session.autoplay, AutoplayMode::Off);
+        assert_eq!(session.autoplay_seed, None);
+        // The mode, a seed and an autoplay mix round-trip, still version 1.
+        let server = "00c36aa1074c465c";
+        let source = MixSource::Navidrome {
+            server: server.into(),
+        };
+        let seed = AutoplaySeed::from_parts(
+            source.clone(),
+            Some(Ingredient::Artist {
+                name: "Yes".into(),
+                id: Some("ar-1".into()),
+            }),
+            vec![
+                Ingredient::Genre {
+                    name: "Prog Rock".into(),
+                },
+                Ingredient::Genre {
+                    name: "Rock".into(),
+                },
+            ],
+            vec![
+                TrackSource::Navidrome {
+                    song_id: "s1".into(),
+                },
+                TrackSource::Navidrome {
+                    song_id: "s2".into(),
+                },
+            ],
+            false,
+        )
+        .unwrap();
+        let mix = Mix::new(
+            "Autoplay: Yes",
+            source,
+            vec![Ingredient::Artist {
+                name: "Yes".into(),
+                id: Some("ar-1".into()),
+            }],
+        )
+        .unwrap();
+        for autoplay in [AutoplayMode::Artist, AutoplayMode::Genre] {
+            let session = Session {
+                autoplay,
+                autoplay_seed: Some(seed.clone()),
+                mix: Some(SessionMix::Autoplay(mix.clone())),
+                ..sample()
+            };
+            let json = encode(&session).unwrap();
+            let text = String::from_utf8_lossy(&json);
+            assert!(text.contains(r#""version":1"#), "{text}");
+            assert!(text.contains(r#""mix":{"autoplay":"#), "{text}");
+            assert_eq!(decode(&json).unwrap().0, session);
+        }
+        // A local seed without an artist.
+        let local = AutoplaySeed::from_parts(
+            MixSource::Local,
+            None,
+            vec![Ingredient::Genre {
+                name: "Jazz".into(),
+            }],
+            vec![TrackSource::Local {
+                path: "/m/a.flac".into(),
+            }],
+            false,
+        )
+        .unwrap();
+        let session = Session {
+            autoplay_seed: Some(local.clone()),
+            ..sample()
+        };
+        let json = String::from_utf8(encode(&session).unwrap()).unwrap();
+        assert!(!json.contains("spent"), "{json}");
+        assert_eq!(decode(json.as_bytes()).unwrap().0, session);
+        // A spent seed stays spent, so it never retries after a restart.
+        let mut spent = local;
+        let mut player = Player::new();
+        player.restore(vec![], None, RepeatMode::Off, 50);
+        assert!(
+            spent
+                .start_navidrome(
+                    AutoplayMode::Artist,
+                    &crate::navidrome::Client::new(
+                        crate::navidrome::client::parse_base_url("http://127.0.0.1:9").unwrap(),
+                        "me".into(),
+                        crate::navidrome::Password::new("x".into()),
+                    )
+                    .unwrap(),
+                    &player,
+                )
+                .is_err()
+        );
+        assert!(spent.is_spent());
+        let session = Session {
+            autoplay_seed: Some(spent),
+            ..sample()
+        };
+        let json = String::from_utf8(encode(&session).unwrap()).unwrap();
+        assert!(json.contains(r#""spent":true"#), "{json}");
+        let restored = decode(json.as_bytes()).unwrap().0.autoplay_seed.unwrap();
+        assert!(restored.is_spent());
+        // An unknown mode is off; an unusable seed is dropped, an unusable
+        // part of one only drops itself; the queue is kept.
+        let base = r#""version":1,"volume":50,"repeat":"off","current":0,"queue":[{"source":{"local":"/m/a.flac"}}]"#;
+        for (value, mode) in [
+            (r#""shuffle""#, AutoplayMode::Off),
+            ("3", AutoplayMode::Off),
+            (r#""genre""#, AutoplayMode::Genre),
+        ] {
+            let text = format!(r#"{{{base},"autoplay":{value}}}"#);
+            let (session, _) = decode(text.as_bytes()).unwrap();
+            assert_eq!(session.autoplay, mode, "{value}");
+            assert_eq!(session.tracks.len(), 1, "{value}");
+        }
+        for value in [
+            r#""x""#,
+            r#"{"source":{"kind":"local"}}"#,
+            r#"{"source":{"kind":"navidrome","server":"https://x"},"genres":["Rock"]}"#,
+            r#"{"source":{"kind":"other"},"genres":["Rock"]}"#,
+            r#"{"source":{"kind":"local"},"genres":[" ", 3]}"#,
+        ] {
+            let text = format!(r#"{{{base},"autoplay_seed":{value}}}"#);
+            let (session, _) = decode(text.as_bytes()).unwrap();
+            assert_eq!(session.autoplay_seed, None, "{value}");
+            assert_eq!(session.tracks.len(), 1, "{value}");
+        }
+        let text = format!(
+            r#"{{{base},"autoplay_seed":{{"source":{{"kind":"local"}},"artist":{{"name":7}},"genres":["Jazz",1],"played":[{{"local":"relative.flac"}},{{"local":"/m/a.flac"}},{{"navidrome":""}},"x"]}}}}"#
+        );
+        let (session, _) = decode(text.as_bytes()).unwrap();
+        let seed = session.autoplay_seed.unwrap();
+        assert_eq!(seed.artist_name(), None);
+        assert_eq!(seed.played().len(), 1);
+        // An autoplay mix that cannot be used is dropped like any mix.
+        let text = format!(r#"{{{base},"mix":{{"autoplay":{{"id":"a"}}}}}}"#);
+        assert_eq!(decode(text.as_bytes()).unwrap().0.mix, None);
     }
 
     #[test]

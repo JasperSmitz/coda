@@ -177,7 +177,9 @@ pub struct RestoredMix {
 /// (the queue plays as a plain queue). A rejected file gives a notice.
 pub fn restore_saved_mix(session: Option<SessionMix>, path: Option<&Path>) -> RestoredMix {
     let mix = match session {
-        None => None,
+        // Autoplay is not wired into the TUI yet (M13 slice 3), and it
+        // never saves one.
+        None | Some(SessionMix::Autoplay(_)) => None,
         Some(SessionMix::Quick(mix)) => Some((mix, false)),
         Some(SessionMix::Saved(id)) => {
             let Some(path) = path else {

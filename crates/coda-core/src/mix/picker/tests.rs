@@ -336,3 +336,35 @@ fn picks_are_deterministic_for_a_seed() {
     assert_eq!(run(42), run(42));
     assert_ne!(run(42), run(43));
 }
+
+#[test]
+fn songs_marked_recent_wait_until_every_other_song_played() {
+    // An artist of 14 songs whose first 10 just played (autoplay's seed):
+    // the window (7) covers only the last 7 marks, yet all 10 wait.
+    let songs = artist_songs("Yes", 14, 14);
+    let played: Vec<TrackSource> = songs[..10].iter().map(|t| t.source.clone()).collect();
+    for seed in 0..20 {
+        let mut picker = Picker::from_pools(vec![songs.clone()]);
+        picker.mark_recent(&played);
+        assert_eq!(picker.window(), 7);
+        let picks = picker.next(4, &mut Rng::from_seed(seed));
+        let fresh: HashSet<TrackSource> = songs[10..].iter().map(|t| t.source.clone()).collect();
+        let picked: HashSet<TrackSource> = picks.iter().map(|t| t.source.clone()).collect();
+        assert_eq!(picked, fresh, "seed {seed}");
+        // Then the marked songs play like any other.
+        let more = picker.next(10, &mut Rng::from_seed(seed));
+        assert_eq!(more.len(), 10);
+    }
+    // Marked before the pool arrives (a Navidrome fetch), it still waits.
+    let mut picker = Picker::new(1);
+    picker.mark_recent(&played);
+    assert!(!picker.has_song_outside(&HashSet::new()), "pool pending");
+    picker.set_pool(0, songs.clone());
+    let picks = picker.next(4, &mut Rng::from_seed(3));
+    assert!(picks.iter().all(|t| !played.contains(&t.source)));
+    // `has_song_outside` looks past the marked songs only.
+    let marked: HashSet<TrackSource> = played.iter().cloned().collect();
+    assert!(picker.has_song_outside(&marked));
+    let all: HashSet<TrackSource> = songs.iter().map(|t| t.source.clone()).collect();
+    assert!(!picker.has_song_outside(&all));
+}

@@ -34,6 +34,11 @@
 //! usual; the resolver replaces it afterwards with [`Picker::set_pool`],
 //! which keeps the recent picks, so the new sample's songs that were just
 //! played still wait their turn.
+//!
+//! Songs can be [marked as recent](Picker::mark_recent) before any pick
+//! (autoplay marks the album or artist that just played): they count as
+//! picked, in that order, and until each is picked again it waits like a
+//! song already played from its pool, so every other song comes first.
 
 use std::collections::{HashMap, HashSet};
 
@@ -118,6 +123,9 @@ pub struct Picker {
     picks: u64,
     window: usize,
     previous: Option<Previous>,
+    /// Songs [marked as recent](Picker::mark_recent) and not picked
+    /// since: they wait like songs already played from their pool.
+    held_back: HashSet<TrackSource>,
 }
 
 impl Picker {
@@ -131,7 +139,65 @@ impl Picker {
             picks: 0,
             window: 0,
             previous: None,
+            held_back: HashSet::new(),
         }
+    }
+
+    /// Marks `sources` (oldest first) as picked just now, before any real
+    /// pick: they are recent (the window applies as to any pick), and
+    /// until each is picked again it waits behind every song not yet
+    /// played, whatever the window. Songs are identified by their source,
+    /// as everywhere in the picker; songs no pool has yet are marked too,
+    /// for pools still to come.
+    pub(crate) fn mark_recent(&mut self, sources: &[TrackSource]) {
+        for source in sources {
+            self.picks += 1;
+            self.last_pick.insert(source.clone(), self.picks);
+            self.held_back.insert(source.clone());
+        }
+    }
+
+    /// Empties every pool whose songs to pick (those it owns, see the
+    /// module docs) are all in `played` while some other pool has one that
+    /// is not (autoplay: a genre that holds only the album that played
+    /// would otherwise bring it back once it leaves the window). Emptying
+    /// a pool can hand its other songs to a larger one, so this repeats
+    /// until nothing changes. At least one pool with a song outside
+    /// `played` is always kept. Returns whether any pool was emptied.
+    pub(crate) fn drop_played_only(&mut self, played: &HashSet<TrackSource>) -> bool {
+        let mut dropped = false;
+        loop {
+            if !self.has_song_outside(played) {
+                return dropped;
+            }
+            let stale = self.indices(|pool| match pool {
+                Pool::Ready { songs, owned, .. } => {
+                    !owned.is_empty()
+                        && owned
+                            .iter()
+                            .all(|&s| played.contains(&songs[s].track.source))
+                }
+                Pool::Pending => false,
+            });
+            if stale.is_empty() {
+                return dropped;
+            }
+            for &i in &stale {
+                self.set_ready(i, Vec::new());
+            }
+            self.reassign();
+            dropped = true;
+        }
+    }
+
+    /// Some pool has a song to pick that is not one of `except`.
+    pub(crate) fn has_song_outside(&self, except: &HashSet<TrackSource>) -> bool {
+        self.pools.iter().any(|pool| match pool {
+            Pool::Ready { songs, owned, .. } => owned
+                .iter()
+                .any(|&s| !except.contains(&songs[s].track.source)),
+            Pool::Pending => false,
+        })
     }
 
     /// A picker with every pool given, one per ingredient in order.
@@ -336,7 +402,9 @@ impl Picker {
             if self.is_recent(&song.track) {
                 return RECENT;
             }
-            let replay = if played.contains(&song.track.source) {
+            let replay = if played.contains(&song.track.source)
+                || self.held_back.contains(&song.track.source)
+            {
                 3
             } else {
                 0
@@ -372,6 +440,7 @@ impl Picker {
         if let Pool::Ready { played, .. } = &mut self.pools[i] {
             played.insert(song.track.source.clone());
         }
+        self.held_back.remove(&song.track.source);
         self.picks += 1;
         self.last_pick.insert(song.track.source.clone(), self.picks);
         self.previous = Some(Previous {

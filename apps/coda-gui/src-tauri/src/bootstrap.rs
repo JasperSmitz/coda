@@ -127,7 +127,9 @@ pub fn restore_mix(
     path: Option<&Path>,
 ) -> (Option<(Mix, bool)>, Option<String>) {
     let mix = match session {
-        None => None,
+        // Autoplay is not wired into the GUI yet (M13 slice 2), and it
+        // never saves one.
+        None | Some(SessionMix::Autoplay(_)) => None,
         Some(SessionMix::Quick(mix)) => Some((mix, false)),
         Some(SessionMix::Saved(id)) => match path.map(|p| crate::engine::read_saved_mix(p, &id)) {
             None => None,
