@@ -2,6 +2,14 @@
 
 Notable changes to the desktop app (`apps/coda-gui`). The terminal player has its own changelog at the repository root. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); the app uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html) and is tagged `coda-gui-v*`.
 
+## [2.0.1] - 2026-12-13
+
+### Changed
+- A new app icon for Neo-Coda: the coda sign, tilted, over violet, rose and amber copies printed slightly off register.
+
+### Fixed
+- Now Playing no longer shows an empty band across the top of the window (the room the browse pages keep for the top bar).
+
 ## [2.0.0] - 2026-11-20 (Neo-Coda)
 
 A redesign of the app around the music, in the spirit of Now Playing: one designed look, coloured by your covers. The app keeps the 1.x engine, sources, queue and keyboard paths. The design is in `docs/DESIGN.md`, and the decision behind it is in ADR 0009.

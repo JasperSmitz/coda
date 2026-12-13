@@ -1,6 +1,6 @@
 # Coda App — Plan
 
-Status: **2.0.0 (Neo-Coda) released** (tag `coda-gui-v2.0.0`, 2026-11-20): the redesign in `DESIGN.md` (ADR 0009), slices N1–N7 and refinement passes R1–R4 below; release notes in `../CHANGELOG.md`. **1.0.0 (Classic)** (tag `coda-gui-v1.0.0`, 2026-11-19) is frozen except critical fixes.
+Status: **2.0.1 (Neo-Coda) released** (tag `coda-gui-v2.0.1`, 2026-12-13; 2.0.0 on 2026-11-20): the redesign in `DESIGN.md` (ADR 0009), slices N1–N7 and refinement passes R1–R4 below; release notes in `../CHANGELOG.md`. **1.0.0 (Classic)** (tag `coda-gui-v1.0.0`, 2026-11-19) is frozen except critical fixes.
 
 ## Stack (decided)
 - **Tauri 2** desktop shell (system webview: WebKitGTK 4.1 on Linux, WKWebView on macOS).
