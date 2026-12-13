@@ -87,6 +87,11 @@ jobs:
       # audio output; PulseAudio with no card falls back to a null sink.
       - name: test (ignored, needs mpv)
         if: runner.os == 'Linux'
+        # mpv tries its PipeWire output first; with no PipeWire server it
+        # usually fails fast, but now and then hangs and a test times out.
+        # The tests that use the default output go straight to PulseAudio.
+        env:
+          CODA_TEST_MPV_AO: pulse
         run: |
           pulseaudio --start --exit-idle-time=-1
           pactl info

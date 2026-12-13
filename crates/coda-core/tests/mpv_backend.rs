@@ -19,8 +19,22 @@ use tokio::time::timeout;
 
 const STEP: Duration = Duration::from_secs(5);
 
+/// A backend on mpv's default audio output, or on `--ao=$CODA_TEST_MPV_AO`
+/// when that is set. CI sets it to `pulse`: on runners with the PipeWire
+/// client library but no PipeWire server, mpv's `pipewire` output (tried
+/// before `pulse`) now and then hangs while opening, and the test sees no
+/// event for seconds (docs/LESSONS.md).
 async fn backend() -> PlaybackHandle {
-    mpv::spawn(MpvOptions::default()).await.expect("mpv starts")
+    let extra_args = match std::env::var("CODA_TEST_MPV_AO") {
+        Ok(ao) if !ao.is_empty() => vec![format!("--ao={ao}")],
+        _ => Vec::new(),
+    };
+    mpv::spawn(MpvOptions {
+        extra_args,
+        ..MpvOptions::default()
+    })
+    .await
+    .expect("mpv starts")
 }
 
 /// A backend whose playback is timed by mpv's own clock (`--ao=null`), for

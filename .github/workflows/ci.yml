@@ -104,4 +104,9 @@ jobs:
           pactl info
       - run: mpv --version
       - name: test (ignored, needs mpv)
+        # mpv tries its PipeWire output first; with no PipeWire server it
+        # usually fails fast, but now and then hangs and a test times out.
+        # The tests that use the default output go straight to PulseAudio.
+        env:
+          CODA_TEST_MPV_AO: pulse
         run: cargo test --locked -p coda-tui -p coda-core --all-targets -- --ignored
