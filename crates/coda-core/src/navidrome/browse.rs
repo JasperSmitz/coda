@@ -79,7 +79,7 @@ use super::{
 };
 use crate::line_input::LineInput;
 use crate::mix::{Ingredient, Mix, MixId};
-use crate::model::{Track, thousands};
+use crate::model::{PlayKind, Track, thousands};
 use crate::queue::Placement;
 
 pub use crate::line_input::MAX_QUERY_CHARS;
@@ -642,6 +642,8 @@ struct Job {
 struct PlayJob {
     label: String,
     target: JobTarget,
+    /// An album or artist play, for autoplay.
+    kind: Option<PlayKind>,
     shuffle: bool,
     error: Option<String>,
 }
@@ -829,6 +831,10 @@ pub enum JobOutcome {
         start: Option<usize>,
         shuffle: bool,
         generation: Generation,
+        /// An album play (an album, or a song in its album's view) or an
+        /// artist play, for autoplay; `None` for playlists, genres and
+        /// search results' songs.
+        kind: Option<PlayKind>,
     },
     /// The latest play request's data could not be fetched.
     PlayFailed { label: String, error: String },
@@ -1117,7 +1123,7 @@ impl Browser {
     /// jobs are not affected.
     pub fn activate(&mut self) -> Vec<JobOutcome> {
         match self.play_target(false) {
-            Some((label, target)) => self.start_play(label, target, false),
+            Some((label, target, kind)) => self.start_play(label, target, kind, false),
             None => {
                 self.open_selected();
                 Vec::new()
@@ -1131,7 +1137,7 @@ impl Browser {
     /// nothing on a Home entry.
     pub fn play_shuffled(&mut self) -> Vec<JobOutcome> {
         match self.play_target(true) {
-            Some((label, target)) => self.start_play(label, target, true),
+            Some((label, target, kind)) => self.start_play(label, target, kind, true),
             None => Vec::new(),
         }
     }
@@ -1201,14 +1207,16 @@ impl Browser {
     }
 
     /// What Enter (or `s`) on the selected row plays: the shown songs from
-    /// the selected one, or a list to fetch.
-    fn play_target(&self, shuffle: bool) -> Option<(String, PlayTarget)> {
+    /// the selected one, or a list to fetch, and whether it is an album or
+    /// artist play.
+    fn play_target(&self, shuffle: bool) -> Option<(String, PlayTarget, Option<PlayKind>)> {
         let view = self.current()?;
         let content = self.content(view)?;
         Some(match content.row(view.selected)? {
             Row::Home(HomeEntry::ShuffleAll) => (
                 RANDOM_SONGS_LABEL.to_owned(),
                 PlayTarget::Fetch(JobTarget::RandomSongs(Resource::RandomSongs)),
+                None,
             ),
             Row::Header(_) | Row::Home(_) | Row::Mix(_) => return None,
             Row::Artist(_) | Row::Genre(_) if !shuffle => return None,
@@ -1217,39 +1225,64 @@ impl Browser {
                 PlayTarget::Fetch(JobTarget::RandomSongs(Resource::GenreRandomSongs(
                     g.query.clone(),
                 ))),
+                None,
             ),
             Row::Song(track) => {
-                let (tracks, start) = match content {
-                    Content::Songs(songs) => (songs.clone(), view.selected),
-                    Content::PlaylistSongs(playlist) => (playlist.tracks.clone(), view.selected),
+                let (tracks, start, kind) = match content {
+                    // An album's songs (the only songs view).
+                    Content::Songs(songs) => (
+                        songs.clone(),
+                        view.selected,
+                        matches!(view.resource, Resource::Album(_)).then_some(PlayKind::Album),
+                    ),
+                    Content::PlaylistSongs(playlist) => {
+                        (playlist.tracks.clone(), view.selected, None)
+                    }
                     // Songs are the last section of search results.
                     Content::Search(results) => (
                         results.tracks.clone(),
                         view.selected
                             .checked_sub(content.len() - results.tracks.len())?,
+                        None,
                     ),
                     _ => return None,
                 };
-                (track.display_name(), PlayTarget::Shown { tracks, start })
+                (
+                    track.display_name(),
+                    PlayTarget::Shown { tracks, start },
+                    kind,
+                )
             }
             Row::Album(a) => (
                 a.name.clone(),
                 PlayTarget::Fetch(JobTarget::Songs(Resource::Album(a.id.clone()))),
+                Some(PlayKind::Album),
             ),
             Row::Playlist(p) => (
                 p.name.clone(),
                 PlayTarget::Fetch(JobTarget::Songs(Resource::Playlist(p.id.clone()))),
+                None,
             ),
             Row::Artist(a) => (
                 a.name.clone(),
                 PlayTarget::Fetch(JobTarget::Artist(a.id.clone())),
+                Some(PlayKind::Artist {
+                    name: a.name.clone(),
+                    id: Some(a.id.clone()),
+                }),
             ),
         })
     }
 
     /// Makes this the latest play request, replacing any still waiting,
     /// and drops the queue jobs pressed before it.
-    fn start_play(&mut self, label: String, target: PlayTarget, shuffle: bool) -> Vec<JobOutcome> {
+    fn start_play(
+        &mut self,
+        label: String,
+        target: PlayTarget,
+        kind: Option<PlayKind>,
+        shuffle: bool,
+    ) -> Vec<JobOutcome> {
         // A random-songs request still in flight: its answer has never
         // been shown (unwanted answers are dropped, never cached), so it
         // is still a fresh set.
@@ -1273,6 +1306,7 @@ impl Browser {
                     start: Some(start),
                     shuffle,
                     generation: self.generation,
+                    kind,
                 });
                 outcomes.extend(self.pump());
             }
@@ -1291,6 +1325,7 @@ impl Browser {
                 self.play = Some(PlayJob {
                     label: label.clone(),
                     target,
+                    kind,
                     shuffle,
                     error: None,
                 });
@@ -1783,6 +1818,7 @@ impl Browser {
                         start: None,
                         shuffle: play.shuffle,
                         generation: self.generation,
+                        kind: play.kind,
                     }
                 }
                 Ok(tracks) => {
@@ -1796,6 +1832,7 @@ impl Browser {
                         start: None,
                         shuffle: play.shuffle,
                         generation: self.generation,
+                        kind: play.kind,
                     }
                 }
             });
@@ -3224,16 +3261,37 @@ mod tests {
                 start: Some(1),
                 shuffle: false,
                 generation: Generation(4),
+                kind: Some(PlayKind::Album),
             }]
         );
         b.go_up();
         let outcomes = b.activate();
         assert!(matches!(
             outcomes.as_slice(),
-            [JobOutcome::Play { start: None, shuffle: false, tracks, .. }] if tracks.len() == 2
+            [JobOutcome::Play { start: None, shuffle: false, tracks, kind: Some(PlayKind::Album), .. }] if tracks.len() == 2
         ));
         assert!(b.take_requests().is_empty());
         assert!(!b.play_pending());
+        // `s` on the artist (all of it cached) is an artist play.
+        b.go_up();
+        let outcomes = b.play_shuffled();
+        let [
+            JobOutcome::Play {
+                kind,
+                shuffle: true,
+                ..
+            },
+        ] = outcomes.as_slice()
+        else {
+            panic!("{outcomes:?}");
+        };
+        assert_eq!(
+            *kind,
+            Some(PlayKind::Artist {
+                name: artist("a").name,
+                id: Some("a".into())
+            })
+        );
         // `s` on Home does nothing; Enter opens.
         b.go_up();
         b.go_up();
@@ -3419,9 +3477,18 @@ mod tests {
         b.move_selection(1);
         assert!(!b.open_selected(), "a song does not open");
         let outcomes = b.activate();
-        let [JobOutcome::Play { tracks, start, .. }] = outcomes.as_slice() else {
+        let [
+            JobOutcome::Play {
+                tracks,
+                start,
+                kind,
+                ..
+            },
+        ] = outcomes.as_slice()
+        else {
             panic!("{outcomes:?}");
         };
+        assert_eq!(*kind, None, "a playlist play leaves no autoplay seed");
         assert_eq!(*start, Some(2));
         assert_eq!(tracks[2], song("s1"));
         // `a` on a song of the playlist appends it.
@@ -4211,6 +4278,7 @@ mod tests {
                     start: None,
                     shuffle: true,
                     generation: Generation(2),
+                    kind: None,
                 }]
             );
             // Taken, not kept: the next press asks again.

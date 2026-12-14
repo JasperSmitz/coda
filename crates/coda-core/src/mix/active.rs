@@ -156,6 +156,19 @@ impl ActiveMix {
         self.autoplay.is_some()
     }
 
+    /// An autoplay mix still deciding: no pool has a song outside the
+    /// seed's played tracks yet. A local one's pools are then set by
+    /// [`AutoplaySeed::check`] (from the library), so a frontend that
+    /// tracks what its pools were resolved from records that after the
+    /// check instead of resolving them again.
+    ///
+    /// [`AutoplaySeed::check`]: super::AutoplaySeed::check
+    pub fn is_undecided(&self) -> bool {
+        self.autoplay
+            .as_ref()
+            .is_some_and(|state| matches!(state.stage, Stage::Undecided { .. }))
+    }
+
     /// Setting the autoplay mode to `mode` ends this mix: an autoplay mix
     /// when Autoplay is switched off (decision 9; the songs it queued
     /// stay). The frontend then drops it (and its fetches).

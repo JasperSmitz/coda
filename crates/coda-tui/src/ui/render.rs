@@ -20,7 +20,7 @@ use unicode_width::UnicodeWidthStr;
 
 use crate::app::{
     App, Connection, Focus, LocalSearch, NAVIDROME_NOT_CONFIGURED, NO_LOCAL_LIBRARY,
-    PRESS_ENTER_TO_CONNECT, ScanState, Source, count,
+    PRESS_ENTER_TO_CONNECT, ScanState, Source, autoplay_label, count,
 };
 use crate::ui::cover::{ArtFrame, ArtPainter, Graphics, RESIZE_SETTLE, area_pixels};
 use crate::ui::{help, now_playing, settings};
@@ -1315,12 +1315,6 @@ fn draw_now_playing(
         RepeatMode::Off => String::new(),
         mode => format!(" Repeat {}", mode.label()),
     };
-    let volume = format!("{repeat} Vol {:>3}%", player.volume());
-    let [gauge_area, volume_area] = Layout::horizontal([
-        Constraint::Min(0),
-        Constraint::Length(volume.width() as u16),
-    ])
-    .areas(progress);
     let duration = player
         .duration()
         .or_else(|| entry.and_then(|e| e.track.duration))
@@ -1337,6 +1331,28 @@ fn draw_now_playing(
         format_time(position),
         duration.map_or_else(|| "--:--".to_owned(), format_time)
     );
+    // Shown like the repeat mode (nothing when off), and left out first
+    // when the bar is narrow, so the timeline keeps its time and a line; a
+    // running autoplay mix's name (`Autoplay: <artist>`) shows in the
+    // status bar instead.
+    let volume = format!("{repeat} Vol {:>3}%", player.volume());
+    let volume = match autoplay_label(app.autoplay()) {
+        Some(mode) => {
+            let with = format!(" Autoplay {mode}{volume}");
+            let needed = with.width() + time.width() + MIN_TIMELINE_LINE;
+            if usize::from(progress.width) >= needed {
+                with
+            } else {
+                volume
+            }
+        }
+        None => volume,
+    };
+    let [gauge_area, volume_area] = Layout::horizontal([
+        Constraint::Min(0),
+        Constraint::Length(volume.width() as u16),
+    ])
+    .areas(progress);
     frame.render_widget(
         LineGauge::default()
             .ratio(ratio)
@@ -1538,6 +1554,10 @@ fn eighths(value: f32, cells: u16) -> u16 {
     };
     (value * f32::from(cells) * 8.0).round() as u16
 }
+
+/// The player bar shows the autoplay mode only while the timeline beside
+/// it keeps at least this many columns of line after its time.
+const MIN_TIMELINE_LINE: usize = 6;
 
 /// The status bar keeps at least this many columns for its message when
 /// the mix's label is added.
@@ -2334,7 +2354,7 @@ mod tests {
         app.handle_action(Action::ToggleHelp, now);
         let screen = render(&app, 80, 24, now);
         assert!(screen.contains(" Help "), "{screen}");
-        assert!(screen.contains("Switch panel"), "{screen}");
+        assert!(screen.contains("switch panel"), "{screen}");
         assert!(screen.contains("Ctrl-C"), "{screen}");
         for text in [
             "Play in context / play entry",
@@ -2347,7 +2367,9 @@ mod tests {
             "Playlists: new / rename / delete",
             "Mark for a quick mix / play marked",
             "Playlist: save / discard order",
-            "Repeat (off/all/one) / visualizer",
+            "Repeat (off/all/one) / autoplay",
+            "Visualizer / Now playing screen",
+            "Local / Navidrome / switch panel",
             "Streamed from Navidrome / marked",
         ] {
             assert!(screen.contains(text), "{text}: {screen}");
@@ -2404,6 +2426,42 @@ mod tests {
         render(&app, 12, 8, now);
         app.handle_action(Action::CycleRepeat, now);
         assert!(!render(&app, 100, 20, now).contains("Repeat one"));
+    }
+
+    #[test]
+    fn the_player_bar_shows_the_autoplay_mode_beside_repeat() {
+        let now = Instant::now();
+        let mut app = App::new("/music".into());
+        assert!(!render(&app, 100, 20, now).contains("Autoplay"));
+        app.handle_action(Action::CycleAutoplay, now);
+        let screen = render(&app, 100, 20, now);
+        assert!(screen.contains(" Autoplay artist Vol 100%"), "{screen}");
+        app.handle_action(Action::CycleRepeat, now);
+        app.handle_action(Action::CycleAutoplay, now);
+        let screen = render(&app, 100, 20, now);
+        assert!(
+            screen.contains(" Autoplay genre Repeat all Vol 100%"),
+            "{screen}"
+        );
+        render(&app, 12, 8, now);
+        app.handle_action(Action::CycleAutoplay, now);
+        let screen = render(&app, 100, 20, now);
+        assert!(screen.contains(" Repeat all Vol 100%"), "{screen}");
+        assert!(!screen.contains("Autoplay genre"), "{screen}");
+    }
+
+    #[test]
+    fn a_narrow_player_bar_drops_the_autoplay_mode_before_the_timeline() {
+        let now = Instant::now();
+        let mut app = App::new("/music".into());
+        app.handle_action(Action::CycleAutoplay, now);
+        assert!(render(&app, 70, 20, now).contains(" Autoplay artist Vol 100%"));
+        for width in [30, 38] {
+            let screen = render(&app, width, 20, now);
+            assert!(!screen.contains("Autoplay artist"), "{width}: {screen}");
+            assert!(screen.contains(" Vol 100%"), "{width}: {screen}");
+            assert!(screen.contains("0:00 / --:-- ──"), "{width}: {screen}");
+        }
     }
 
     #[test]
@@ -3553,7 +3611,7 @@ mod tests {
         );
         assert!(status.contains("Playing mix Late"), "{narrow}");
         // Narrower, the label is left out and the message keeps its room.
-        for width in [30, 40, 45] {
+        for width in [30, 38] {
             let narrow = render(&app, width, 16, now);
             let status = narrow.lines().last().unwrap();
             assert!(!status.contains("Mix:"), "{width}: {narrow}");

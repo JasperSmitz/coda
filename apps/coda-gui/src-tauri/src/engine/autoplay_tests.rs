@@ -884,3 +884,22 @@ async fn another_server_stops_navidrome_autoplay_in_its_own_words() {
         "{texts:?}"
     );
 }
+
+#[tokio::test]
+async fn reconnecting_starts_a_navidrome_seed_that_waited() {
+    let server = yes_server().await;
+    let client = navidrome_client(&server, "listener");
+    let (mut engine, _) = at_close_end(client.clone(), AutoplayDto::Artist, &["Prog Rock"]);
+    let now = Instant::now();
+    let change = |client| SettingsChange::Client {
+        client,
+        scrobble: false,
+    };
+    engine.apply_settings(change(None), now).unwrap();
+    assert!(engine.full_snapshot().mix.is_none(), "no client: it waits");
+    engine.apply_settings(change(Some(client)), now).unwrap();
+    assert!(
+        engine.full_snapshot().mix.is_some_and(|m| m.autoplay),
+        "back at once, without another intent"
+    );
+}

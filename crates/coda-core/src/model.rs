@@ -14,6 +14,20 @@ pub enum TrackSource {
     Navidrome { song_id: String },
 }
 
+/// What a browser's play was, when it played an album or an artist (all
+/// of it, shuffled, or from one of its tracks): a frontend then leaves an
+/// autoplay seed ([`crate::mix::AutoplaySeed`]). Other plays (playlists,
+/// folders, genres, Shuffle all, search results) have none.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PlayKind {
+    Album,
+    /// The artist's name as shown (untrusted) and, for Navidrome, its id.
+    Artist {
+        name: String,
+        id: Option<String>,
+    },
+}
+
 /// Optional metadata as read from tags. `Track` applies the fallbacks.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TrackMetadata {

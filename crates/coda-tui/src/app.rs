@@ -34,7 +34,7 @@
 //! against whatever client is current at their next load.
 //!
 //! The session (queue, current entry, volume, repeat mode, visualizer on or
-//! off) is restored at
+//! off, autoplay and the mix) is restored at
 //! startup ([`App::restore_session`]) and saved by the loop: [`App`] only
 //! reports that a save is due ([`App::take_due_save`], debounced by
 //! [`SAVE_DEBOUNCE`]) and hands over a snapshot; the loop writes it on a
@@ -74,8 +74,8 @@ use coda_core::library::scan::{self, ScanEvent};
 use coda_core::library::search::{self, SearchResults};
 use coda_core::library::{Library, MAX_PLAYLISTS};
 use coda_core::line_input::LineInput;
-use coda_core::model::Track;
 use coda_core::model::thousands;
+use coda_core::model::{PlayKind, Track};
 use coda_core::navidrome;
 use coda_core::navidrome::Hidden;
 use coda_core::navidrome::browse::{
@@ -96,8 +96,10 @@ use coda_core::settings::{self, Change, Settings};
 use coda_core::setup_actions::{self, Reply, SaveNavidrome};
 use coda_core::visualizer::Meter;
 
+mod autoplay;
 mod mix;
 
+pub use autoplay::autoplay_label;
 pub use mix::{LoadedMix, MixLoad, MixesLoaded, MixesRead, RestoredMix, restore_saved_mix};
 
 /// Redraw interval when nothing else changes (progress, status expiry).
@@ -227,6 +229,8 @@ pub enum Action {
     ShuffleUpcoming,
     /// `r`: cycle repeat off → all → one.
     CycleRepeat,
+    /// `u`: cycle autoplay off → artist → genre.
+    CycleAutoplay,
     TogglePause,
     Next,
     Previous,
@@ -306,6 +310,7 @@ impl Action {
                 | Self::VolumeUp
                 | Self::VolumeDown
                 | Self::CycleRepeat
+                | Self::CycleAutoplay
                 | Self::ToggleVisualizer
                 | Self::ToggleHelp
                 | Self::CloseHelp
@@ -493,6 +498,10 @@ pub struct App {
     mix_fetch_queue: Vec<(u64, coda_core::mix::navidrome::Fetch)>,
     /// Bumped when the mix (saved with the session) changes.
     mix_revision: u64,
+    /// The autoplay setting (`u`; saved with the session).
+    autoplay: coda_core::mix::AutoplayMode,
+    /// What the last album or artist play left, while it owns the queue.
+    autoplay_seed: Option<coda_core::mix::AutoplaySeed>,
 }
 
 impl App {
@@ -577,6 +586,8 @@ impl App {
             mix_load: None,
             mix_fetch_queue: Vec::new(),
             mix_revision: 0,
+            autoplay: coda_core::mix::AutoplayMode::Off,
+            autoplay_seed: None,
         }
     }
 
@@ -653,8 +664,9 @@ impl App {
     }
 
     /// Restores a saved session: the queue, its current entry (selected in
-    /// the Queue panel), the repeat mode and the visualizer, without
-    /// playing anything. Returns the commands that apply the saved volume
+    /// the Queue panel), the repeat mode, the visualizer and autoplay (the
+    /// mode, and the seed adopting the restored queue), without playing
+    /// anything. Returns the commands that apply the saved volume
     /// (if it differs from the backend's startup volume) and turn the
     /// visualizer on (if it was). The restored state counts as saved.
     pub fn restore_session(&mut self, session: Session, now: Instant) -> Vec<PlaybackCommand> {
@@ -666,6 +678,7 @@ impl App {
             session.volume,
         );
         let mut commands = resolve::dispatch(&mut self.player, self.navidrome.as_ref(), commands);
+        self.restore_autoplay(session.autoplay, session.autoplay_seed);
         self.visualizer = session.visualizer;
         commands.extend(self.sync_visualizer());
         let queue = self.player.queue();
@@ -725,6 +738,8 @@ impl App {
         Session {
             visualizer: self.visualizer,
             mix: self.session_mix(),
+            autoplay: self.autoplay,
+            autoplay_seed: self.session_seed(),
             ..Session::from_player(&self.player)
         }
     }
@@ -1310,6 +1325,10 @@ impl App {
                 self.player.cycle_repeat();
                 Vec::new()
             }
+            Action::CycleAutoplay => {
+                self.cycle_autoplay(now);
+                Vec::new()
+            }
             Action::TogglePause => self.player.toggle_pause(),
             Action::Next => self.player.play_next(),
             Action::Previous => self.player.play_previous(),
@@ -1596,7 +1615,11 @@ impl App {
         // new client, so it is still reported (only the load current at the
         // swap is not).
         let commands = self.player.client_changed();
-        self.dispatch(commands, now)
+        let mut commands = self.dispatch(commands, now);
+        // A Navidrome autoplay seed that waited for a client starts now (and
+        // one for another account is spent).
+        commands.extend(self.check_mix(now));
+        commands
     }
 
     /// A client swap for the loop: ping the new client and replace the
@@ -1884,7 +1907,8 @@ impl App {
                     .iter()
                     .map(|id| self.library.track(*id).clone())
                     .collect();
-                self.play_tracks(context.label, tracks, context.start, shuffle, now)
+                let seed = context.kind.map(|kind| (Source::Local, kind));
+                self.play_tracks(context.label, tracks, context.start, shuffle, seed, now)
             }
             None => {
                 if !shuffle {
@@ -1900,16 +1924,19 @@ impl App {
     /// order with the `start` track first. This is the latest play
     /// request: one still waiting for Navidrome is dropped, and so are
     /// Navidrome adds not applied yet (the replace would wipe them).
+    /// `seed`: an album or artist play, for autoplay
+    /// ([`App::replace_queue`]).
     fn play_tracks(
         &mut self,
         label: String,
         tracks: Vec<Track>,
         start: Option<usize>,
         shuffle: bool,
+        seed: Option<(Source, PlayKind)>,
         now: Instant,
     ) -> Vec<PlayerCommand> {
         let dropped = self.local_replace_started(now);
-        let (commands, text) = self.replace_queue(label, tracks, start, shuffle);
+        let (commands, text) = self.replace_queue(label, tracks, start, shuffle, seed);
         if let Some(text) = text {
             self.set_status(format!("{text}{}", dropped_note(dropped)), now);
         }
@@ -1977,6 +2004,7 @@ impl App {
             // Refused (playback unavailable); the player says why.
             return (commands, None);
         }
+        self.arm_autoplay(Source::Local, None);
         self.queue_selected = 0;
         tracing::debug!(
             tracks = self.player.queue().len(),
@@ -1988,13 +2016,16 @@ impl App {
     }
 
     /// [`App::play_tracks`] without dropping a waiting play request.
-    /// Returns the commands and the status text.
+    /// Once the queue is replaced, an album or artist play (`seed`: of
+    /// that source) leaves an autoplay seed, and any other drops it
+    /// ([`App::arm_autoplay`]). Returns the commands and the status text.
     fn replace_queue(
         &mut self,
         label: String,
         tracks: Vec<Track>,
         start: Option<usize>,
         shuffle: bool,
+        seed: Option<(Source, PlayKind)>,
     ) -> (Vec<PlayerCommand>, Option<String>) {
         if tracks.is_empty() {
             return (Vec::new(), Some(format!("Nothing to play in {label}")));
@@ -2005,6 +2036,10 @@ impl App {
         if commands.is_empty() {
             // Refused (playback unavailable); the player says why.
             return (commands, None);
+        }
+        match seed {
+            Some((source, kind)) => self.arm_autoplay(source, Some(kind)),
+            None => self.arm_autoplay(Source::Local, None),
         }
         let queue = self.player.queue();
         if let Some(pos) = queue.current().and_then(|id| queue.position(id)) {
@@ -2066,7 +2101,15 @@ impl App {
         };
         let (tracks, start) = (search.results.tracks.clone(), search.selected);
         self.supersede_mix_requests(now);
-        self.play_tracks(track.display_name(), tracks, Some(start), shuffle, now)
+        // Search results are no album or artist play: no autoplay seed.
+        self.play_tracks(
+            track.display_name(),
+            tracks,
+            Some(start),
+            shuffle,
+            None,
+            now,
+        )
     }
 
     fn enqueue_search_result(&mut self, placement: Placement, now: Instant) {
@@ -2118,6 +2161,7 @@ impl App {
                     start,
                     shuffle,
                     generation,
+                    kind,
                 } => {
                     // The browser is replaced with its client, so this
                     // only guards against a mix-up.
@@ -2125,7 +2169,8 @@ impl App {
                         tracing::debug!("play request for an old client ignored");
                         continue;
                     }
-                    let (play, text) = self.replace_queue(label, tracks, start, shuffle);
+                    let seed = kind.map(|kind| (Source::Navidrome, kind));
+                    let (play, text) = self.replace_queue(label, tracks, start, shuffle, seed);
                     commands = play;
                     played = text.or(played);
                 }
@@ -2619,6 +2664,7 @@ pub async fn run(
     let session = restored.session;
     playback.send_all(app.restore_session(session.session, now));
     app.restore_mix(restored.mix.mix, now);
+    app.restore_autoplay_mix(restored.mix.autoplay, now);
     // The session's notice, and a mixes file rejected while reading the
     // session's mix.
     let notice = [session.notice, restored.mix.notice]
@@ -4798,6 +4844,7 @@ mod tests {
             start: None,
             shuffle: false,
             generation: Generation(0),
+            kind: None,
         };
         assert!(app.apply_job_outcomes(vec![stale], now).is_empty());
         assert_eq!(queue_titles(&app), ["Remote old"]);

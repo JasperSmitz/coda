@@ -57,7 +57,10 @@ impl Engine {
         let commands = match change {
             SettingsChange::Client { client, scrobble } => {
                 let connected = client.is_some();
-                let commands = self.swap_client(client, scrobble, now);
+                let mut commands = self.swap_client(client, scrobble, now);
+                // A Navidrome autoplay seed that waited for a client
+                // starts now (one for another account is spent).
+                commands.extend(self.check_mix(now));
                 self.notify(
                     if connected {
                         "Navidrome saved; connecting"

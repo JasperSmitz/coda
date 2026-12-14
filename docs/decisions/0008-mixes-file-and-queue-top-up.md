@@ -25,3 +25,11 @@
   - `flock` is advisory: only Coda's own writers take it. A file edited by hand while an app writes may lose the hand edit.
   - Each frontend must call `wants_top_up` after every batch it applies; a frontend that forgets stops at the end of the queue like any other queue.
   - A reader takes the lock too (shared), so reading the file needs the data directory to be writable for the lock file; without it the file is read unlocked and never set aside.
+
+## Amendment (2026-12-13): a continuing mix (autoplay, M13)
+- **Context:** Autoplay (`docs/plans/autoplay.md`) continues an album or artist play with an automatic quick mix. Replacing the queue would throw away what the user played and what they queued after it.
+- **Decision:**
+  - **A continuing mix adopts the queue** instead of replacing it: a continuing (autoplay) mix, made by `AutoplaySeed::start_*` or, on restore, `ActiveMix::continuing`, owns the queue at once and `start` on it is a no-op; the top-up appends after the album (and after anything the user queued), and `append`'s `stopped_at_end` rule resumes playback when its songs come late. Ownership, the end on replace or clear, and the cap trim are unchanged.
+  - **It holds back until decided:** the played tracks are marked recent in the `Picker` and the mix does not top up until some pool has a song outside them; pools holding only played songs are emptied (indices kept, so `MixFetches` stays in step). A Navidrome decision waits for `MixFetches::exhausted` (every pending pool has used its retries), not `settled`, whose "can start" does not mean "nothing new to play".
+  - **The session** saves it as `{"autoplay": <mix>}` within the existing `mix` field, and the seed beside it; an older build drops the unknown value as an unusable mix. Autoplay mixes are never written to `mixes.json`, whose `VERSION` is unchanged.
+- **Consequences:** frontends call `AutoplaySeed::check` after every batch while an autoplay mix exists, before the top-up; a local check resolves pending pools from the library itself, so a restored or fallback mix needs nothing else.

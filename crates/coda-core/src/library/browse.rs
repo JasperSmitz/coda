@@ -15,7 +15,7 @@ use super::tags::{Album, AlbumId, AlbumOrder, Artist, ArtistId, Genre, GenreId};
 use super::tree::{DirNode, TrackId};
 use super::{Library, LocalPlaylist, PlaylistId};
 use crate::mix::{Ingredient, Mix, MixId};
-use crate::model::Track;
+use crate::model::{PlayKind, Track};
 
 /// An entry of the local Home view.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -145,6 +145,9 @@ pub struct PlayContext {
     /// The selected track's index in `tracks`; `None` when a whole album,
     /// playlist, artist or folder was selected.
     pub start: Option<usize>,
+    /// An album play (an album, or a track in its album's view) or an
+    /// artist play (`s` on an artist), for autoplay; `None` for the rest.
+    pub kind: Option<PlayKind>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -338,23 +341,32 @@ impl LocalBrowser {
     /// genre or folder, and in an empty view.
     pub fn play_context(&self, library: &Library, shuffle: bool) -> Option<PlayContext> {
         let row = self.selected_row(library)?;
-        let whole = |label: &str, tracks: Vec<TrackId>| PlayContext {
+        let whole = |label: &str, tracks: Vec<TrackId>, kind: Option<PlayKind>| PlayContext {
             label: label.to_owned(),
             tracks,
             start: None,
+            kind,
         };
         Some(match row {
             Row::Home(_) | Row::Mix(_) => return None,
             Row::Track(_, track) => {
-                let (tracks, start) = match self.current() {
+                let (tracks, start, kind) = match self.current() {
                     View::Folder(path) => {
                         let dir = folder(library, path);
-                        (dir.tracks().to_vec(), self.selected() - dir.dirs().len())
+                        (
+                            dir.tracks().to_vec(),
+                            self.selected() - dir.dirs().len(),
+                            None,
+                        )
                     }
-                    View::Album(id) => {
-                        (library.tags().album(*id).tracks().to_vec(), self.selected())
+                    View::Album(id) => (
+                        library.tags().album(*id).tracks().to_vec(),
+                        self.selected(),
+                        Some(PlayKind::Album),
+                    ),
+                    View::Playlist(id) => {
+                        (library.playlist(*id).tracks.clone(), self.selected(), None)
                     }
-                    View::Playlist(id) => (library.playlist(*id).tracks.clone(), self.selected()),
                     // Tracks are only shown in the views above.
                     _ => return None,
                 };
@@ -362,14 +374,24 @@ impl LocalBrowser {
                     label: track.display_name(),
                     tracks,
                     start: Some(start),
+                    kind,
                 }
             }
-            Row::Album(album, _) => whole(album.name(), album.tracks().to_vec()),
-            Row::Playlist(playlist) => whole(&playlist.name, playlist.tracks.clone()),
+            Row::Album(album, _) => {
+                whole(album.name(), album.tracks().to_vec(), Some(PlayKind::Album))
+            }
+            Row::Playlist(playlist) => whole(&playlist.name, playlist.tracks.clone(), None),
             Row::Artist(_) | Row::Dir(_) | Row::Genre(_) if !shuffle => return None,
-            Row::Artist(artist) => whole(artist.name(), self.selected_tracks(library)?),
-            Row::Genre(genre) => whole(genre.name(), self.selected_tracks(library)?),
-            Row::Dir(dir) => whole(dir.name(), self.selected_tracks(library)?),
+            Row::Artist(artist) => whole(
+                artist.name(),
+                self.selected_tracks(library)?,
+                Some(PlayKind::Artist {
+                    name: artist.name().to_owned(),
+                    id: None,
+                }),
+            ),
+            Row::Genre(genre) => whole(genre.name(), self.selected_tracks(library)?, None),
+            Row::Dir(dir) => whole(dir.name(), self.selected_tracks(library)?, None),
         })
     }
 
@@ -764,6 +786,7 @@ mod tests {
         assert_eq!(shuffled.label, "Rock");
         assert_eq!(titles(&library, &shuffled.tracks), ["1", "1"]);
         assert_eq!(shuffled.start, None);
+        assert_eq!(shuffled.kind, None, "a genre play leaves no autoplay seed");
         assert_eq!(
             browser.selected_tracks(&library),
             Some(shuffled.tracks.clone())
@@ -786,9 +809,49 @@ mod tests {
         let album = browser.play_context(&library, false).unwrap();
         assert_eq!(album.label, "Aa");
         assert_eq!(album.tracks.len(), 2);
+        assert_eq!(album.kind, Some(PlayKind::Album));
         // Back on the genre that was open.
         browser.go_up(&library);
         assert_eq!(browser.selected_key(&library), Some(RowKey::Genre(rock)));
+    }
+
+    #[test]
+    fn album_and_artist_plays_say_so_for_autoplay() {
+        let library = library(vec![
+            track("a/1.flac", "Yes", "Fragile", 1, &["Prog"]),
+            track("a/2.flac", "Yes", "Fragile", 2, &["Prog"]),
+        ]);
+        // Home → Artists: `s` on the artist is an artist play.
+        let mut browser = LocalBrowser::new();
+        browser.move_selection(&library, 3);
+        assert!(browser.open_selected(&library));
+        assert_eq!(browser.play_context(&library, false), None);
+        let artist = browser.play_context(&library, true).unwrap();
+        assert_eq!(
+            artist.kind,
+            Some(PlayKind::Artist {
+                name: "Yes".into(),
+                id: None
+            })
+        );
+        // Its albums: an album play, whole or from one of its tracks.
+        assert!(browser.open_selected(&library));
+        assert_eq!(
+            browser.play_context(&library, false).unwrap().kind,
+            Some(PlayKind::Album)
+        );
+        assert!(browser.open_selected(&library));
+        browser.move_selection(&library, 1);
+        let from_track = browser.play_context(&library, true).unwrap();
+        assert_eq!(from_track.start, Some(1));
+        assert_eq!(from_track.kind, Some(PlayKind::Album));
+        // Folders are not.
+        let mut folders = LocalBrowser::new();
+        folders.move_selection(&library, 2);
+        assert!(folders.open_selected(&library));
+        assert_eq!(folders.play_context(&library, true).unwrap().kind, None);
+        assert!(folders.open_selected(&library));
+        assert_eq!(folders.play_context(&library, false).unwrap().kind, None);
     }
 
     #[test]

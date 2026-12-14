@@ -1,6 +1,6 @@
 # Autoplay: brief
 
-- **Status:** approved by the owner 2026-12-13 ("same artist, all genres balanced, skip playlists, and go ahead!"). Branch `autoplay`. Milestone M13.
+- **Status:** approved by the owner 2026-12-13 ("same artist, all genres balanced, skip playlists, and go ahead!"). Branch `autoplay`. Milestone M13. Implemented 2026-12-14 (core 3001139, GUI b77e1c2, TUI and docs in the slice 3 commit); owner smoke checks pending.
 - **Owner's words:**
   > Build a "Autoplay" function. This should be a toggle and have two main options: Autoplay (artist) and Autoplay (Genre). The purpose is for giving the option of continuous playback even after the current context finished. I'm not sure how this would work in a playlist, so maybe it should just be left for album/artist play.
 - **Why now:** "Endless play and autoplay" has been listed after 1.0 since M7. Mixes (M12) left it out on purpose and built everything it needs.

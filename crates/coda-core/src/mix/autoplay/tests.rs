@@ -124,6 +124,27 @@ fn an_album_play_arms_a_seed_until_the_queue_is_replaced() {
 }
 
 #[test]
+fn a_queue_emptied_entry_by_entry_drops_the_seed() {
+    let tracks = album_of("Yes", "Fragile", 2, &["Prog Rock"]);
+    let mut player = Player::new();
+    let seed = play_album(&mut player, &tracks, MixSource::Local);
+    let context = player.queue_context();
+    let ids: Vec<_> = player.queue().entries().iter().map(|e| e.id).collect();
+    player.remove(ids[0]);
+    assert!(seed.owns_queue(&player), "one entry is left");
+    player.remove(ids[1]);
+    assert_eq!(
+        player.queue_context(),
+        context,
+        "no clear: the same context"
+    );
+    assert!(!seed.owns_queue(&player));
+    assert!(!seed.is_due(AutoplayMode::Artist, None, None, &player));
+    // The frontend drops it then (its check runs after every action), so
+    // songs added afterwards never continue the old play.
+}
+
+#[test]
 fn an_albums_artist_is_its_album_artist_else_its_track_artist() {
     let player = Player::new();
     let mut tracks = album_of("Various", "Hits", 2, &[]);
@@ -884,6 +905,7 @@ fn a_restored_undecided_mix_decides_again_with_its_seed() {
     ));
     assert!(active.picker().is_ready(), "resolved by check");
     assert_eq!(active.wants_top_up(&player), None, "the album is held back");
+    assert!(active.is_undecided());
     // Scanned: the artist has nothing else; the genre plays instead.
     let done = AutoplayPools::Local {
         library: &lib,
@@ -895,10 +917,12 @@ fn a_restored_undecided_mix_decides_again_with_its_seed() {
     let mut active = *fallback;
     assert_eq!(active.mix().ingredients, [genre("Prog Rock")]);
     assert_eq!(active.picker().pending(), [0], "still to come");
+    assert!(active.is_undecided());
     assert!(matches!(
         seed.check(&mut active, done, &player),
         AutoplayCheck::Continue
     ));
+    assert!(!active.is_undecided(), "decided: it has songs");
     let _ = active.top_up(&mut player, &mut Rng::from_seed(2));
     let added: HashSet<TrackSource> = player.queue().entries()[fragile.len()..][..foxtrot.len()]
         .iter()

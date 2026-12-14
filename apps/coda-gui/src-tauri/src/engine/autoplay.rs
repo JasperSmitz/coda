@@ -309,7 +309,8 @@ impl Engine {
         };
         match started {
             Ok((active, fetches, resolved)) => {
-                tracing::info!(mix = %active.mix().name, "autoplay started");
+                // Never the name: it holds an artist or genre from tags.
+                tracing::info!(navidrome = fetches.is_some(), "autoplay started");
                 let state = MixState {
                     tag: self.next_mix_tag(),
                     active,
@@ -348,19 +349,32 @@ impl Engine {
         }
         let player = &self.player;
         let MixState {
-            active, fetches, ..
+            active,
+            fetches,
+            resolved,
+            ..
         } = state;
         match fetches {
             Some(fetches) => seed.check(active, AutoplayPools::Navidrome(fetches), player),
             None => self.browse.read_library(|view| match view {
-                Some(view) => seed.check(
-                    active,
-                    AutoplayPools::Local {
-                        library: view.library,
-                        scanning,
-                    },
-                    player,
-                ),
+                Some(view) => {
+                    // An undecided mix's pools are set from the library by
+                    // the check: recorded, so the top-up does not set them
+                    // again.
+                    let undecided = active.is_undecided();
+                    let check = seed.check(
+                        active,
+                        AutoplayPools::Local {
+                            library: view.library,
+                            scanning,
+                        },
+                        player,
+                    );
+                    if undecided {
+                        *resolved = Some((view.generation, view.library.len()));
+                    }
+                    check
+                }
                 None => AutoplayCheck::Continue,
             }),
         }
@@ -395,7 +409,10 @@ impl Engine {
                 }
             }
         };
-        tracing::info!(mix = %active.mix().name, "autoplay falls back to the genres");
+        tracing::info!(
+            navidrome = fetches.is_some(),
+            "autoplay falls back to the genres"
+        );
         let state = MixState {
             tag: self.next_mix_tag(),
             active,

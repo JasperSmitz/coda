@@ -433,9 +433,11 @@ impl AutoplaySeed {
     }
 
     /// The queue is still the one the play made (anything that replaces
-    /// or clears it ends that). Once `false`, the frontend drops the seed.
+    /// or clears it ends that) and is not empty (its entries removed one
+    /// by one end it too, so a later add never continues an old play).
+    /// Once `false`, the frontend drops the seed.
     pub fn owns_queue(&self, player: &Player) -> bool {
-        self.context == Some(player.queue_context())
+        self.context == Some(player.queue_context()) && !player.queue().is_empty()
     }
 
     /// Takes the queue as it is as the play's own: for a seed restored

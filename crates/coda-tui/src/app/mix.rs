@@ -43,10 +43,14 @@
 //!   go out after every check and on the retry timer
 //!   ([`App::mix_retry_at`], [`App::mix_retry`]).
 //! - **End:** another server (or none) ends a Navidrome mix, with a
-//!   message.
+//!   message (an autoplay mix's says "Autoplay stopped: …").
+//! - **Autoplay** (M13) lives in `app/autoplay.rs`: it starts and decides
+//!   its mix inside [`App::check_mix`], before the top-up, and the mix it
+//!   starts is the playing mix here like any other.
 //! - **Session:** the mix that owns the queue is saved with the TUI's
 //!   session (its id, or a quick mix's recipe) and restored at startup,
-//!   adopting the restored queue ([`App::restore_mix`]). A mixes file
+//!   adopting the restored queue ([`App::restore_mix`]; an autoplay mix:
+//!   [`App::restore_autoplay_mix`]). A mixes file
 //!   rejected then is reported in the startup status
 //!   ([`restore_saved_mix`]).
 
@@ -65,13 +69,13 @@ use super::*;
 #[derive(Debug)]
 pub(super) struct MixState {
     /// Tags its fetches, so their results reach this mix only.
-    tag: u64,
-    active: ActiveMix,
+    pub(super) tag: u64,
+    pub(super) active: ActiveMix,
     /// A Navidrome mix's fetches; `None` for a local mix.
-    fetches: Option<MixFetches>,
+    pub(super) fetches: Option<MixFetches>,
     /// A local mix: the library size its pools were resolved from; they
     /// are resolved again once the scan added more.
-    resolved: Option<usize>,
+    pub(super) resolved: Option<usize>,
 }
 
 /// A read of the mixes file for the loop ([`App::take_mixes_read`]).
@@ -169,6 +173,8 @@ fn read_saved_mix(path: &Path, id: &MixId) -> ReadMix {
 pub struct RestoredMix {
     /// `true`: a saved mix.
     pub mix: Option<(Mix, bool)>,
+    /// An autoplay mix's recipe ([`App::restore_autoplay_mix`]).
+    pub autoplay: Option<Mix>,
     pub notice: Option<String>,
 }
 
@@ -177,9 +183,13 @@ pub struct RestoredMix {
 /// (the queue plays as a plain queue). A rejected file gives a notice.
 pub fn restore_saved_mix(session: Option<SessionMix>, path: Option<&Path>) -> RestoredMix {
     let mix = match session {
-        // Autoplay is not wired into the TUI yet (M13 slice 3), and it
-        // never saves one.
-        None | Some(SessionMix::Autoplay(_)) => None,
+        None => None,
+        Some(SessionMix::Autoplay(mix)) => {
+            return RestoredMix {
+                autoplay: Some(mix),
+                ..RestoredMix::default()
+            };
+        }
         Some(SessionMix::Quick(mix)) => Some((mix, false)),
         Some(SessionMix::Saved(id)) => {
             let Some(path) = path else {
@@ -199,14 +209,17 @@ pub fn restore_saved_mix(session: Option<SessionMix>, path: Option<&Path>) -> Re
                 }
                 ReadMix::Rejected(notice) => {
                     return RestoredMix {
-                        mix: None,
                         notice: Some(notice),
+                        ..RestoredMix::default()
                     };
                 }
             }
         }
     };
-    RestoredMix { mix, notice: None }
+    RestoredMix {
+        mix,
+        ..RestoredMix::default()
+    }
 }
 
 pub const NO_MIXES_FILE: &str = "Mixes are not available: no data folder";
@@ -219,6 +232,17 @@ pub const GONE: &str = "That mix no longer exists";
 pub const MARKS_IN_LISTS: &str =
     "Marks work in the library's lists (genres, artists and albums), not in search results";
 pub const NO_ALBUM_ARTIST: &str = "This album has no artist, so it cannot be found again for a mix";
+pub const AUTOPLAY_NO_SERVER: &str = "Autoplay stopped: not connected to Navidrome";
+pub const AUTOPLAY_OTHER_SERVER: &str = "Autoplay stopped: another Navidrome server";
+
+/// What ending an autoplay mix for `text`'s reason says instead.
+fn autoplay_notice(text: &str) -> &str {
+    match text {
+        NO_SERVER => AUTOPLAY_NO_SERVER,
+        OTHER_SERVER => AUTOPLAY_OTHER_SERVER,
+        text => text,
+    }
+}
 
 impl App {
     /// The shared mixes file (`None`: no data folder; mixes are then not
@@ -233,13 +257,17 @@ impl App {
     }
 
     /// The mix loading, else the one playing, for the status bar: `Mix:
-    /// <name>` or `Quick mix: <name>`, with `(loading…)` while loading.
+    /// <name>` or `Quick mix: <name>`, with `(loading…)` while loading. An
+    /// autoplay mix shows its name as it is (`Autoplay: <artist>`).
     pub fn mix_label(&self) -> Option<String> {
         let (state, loading) = match (&self.pending_mix, &self.mix) {
             (Some(state), _) => (state, true),
             (None, Some(state)) => (state, false),
             (None, None) => return None,
         };
+        if state.active.is_autoplay() {
+            return Some(state.active.mix().name.clone());
+        }
         let kind = if state.active.is_saved() {
             "Mix"
         } else {
@@ -431,14 +459,14 @@ impl App {
 
     // ----- playing a mix -----------------------------------------------
 
-    fn next_mix_tag(&mut self) -> u64 {
+    pub(super) fn next_mix_tag(&mut self) -> u64 {
         self.mix_tags += 1;
         self.mix_tags
     }
 
     /// The playing or pending mix changed: the session is saved again
     /// (debounced) even if the queue did not change.
-    fn mix_changed(&mut self, now: Instant) {
+    pub(super) fn mix_changed(&mut self, now: Instant) {
         self.mix_revision += 1;
         self.note_changes(now);
     }
@@ -457,7 +485,7 @@ impl App {
     }
 
     /// Drops fetches of mix `tag` not spawned yet.
-    fn forget_fetches(&mut self, tag: u64) {
+    pub(super) fn forget_fetches(&mut self, tag: u64) {
         self.mix_fetch_queue.retain(|(t, _)| *t != tag);
     }
 
@@ -644,15 +672,31 @@ impl App {
 
     /// Drops the mix that plays (and its coordinator, which stops its
     /// fetches). The session no longer saves it.
-    fn end_mix(&mut self, now: Instant) {
+    pub(super) fn end_mix(&mut self, now: Instant) {
         if let Some(state) = self.mix.take() {
             self.forget_fetches(state.tag);
             self.mix_changed(now);
         }
     }
 
+    /// Ends the mix that plays with `text` as the status; an autoplay mix
+    /// says so in its own words ([`autoplay_notice`]).
+    fn end_mix_with(&mut self, text: &str, now: Instant) {
+        if let Some(state) = &self.mix {
+            let text = if state.active.is_autoplay() {
+                autoplay_notice(text)
+            } else {
+                text
+            };
+            let text = text.to_owned();
+            self.end_mix(now);
+            self.set_status(text, now);
+        }
+    }
+
     /// After every action, playback event, fetch result, retry and scan
-    /// batch: drops a mix that has ended, tops the queue up and queues due
+    /// batch: drops a mix that has ended, starts or decides autoplay
+    /// ([`App::check_autoplay`]), tops the queue up and queues due
     /// fetches. Returns the commands to send.
     pub(super) fn check_mix(&mut self, now: Instant) -> Vec<PlaybackCommand> {
         if let Some(state) = &self.pending_mix {
@@ -664,6 +708,7 @@ impl App {
                 self.set_status(OTHER_SERVER, now);
             }
         }
+        self.check_autoplay(now);
         let commands = self.check_playing_mix(now);
         self.queue_due_fetches(now);
         commands
@@ -679,8 +724,7 @@ impl App {
             return Vec::new();
         }
         if state.fetches.as_ref().is_some_and(MixFetches::other_server) {
-            self.end_mix(now);
-            self.set_status(OTHER_SERVER, now);
+            self.end_mix_with(OTHER_SERVER, now);
             return Vec::new();
         }
         if state.active.wants_top_up(&self.player).is_some() && state.fetches.is_none() {
@@ -725,7 +769,7 @@ impl App {
 
     /// Queues the fetches the coordinators (pending and playing) say are
     /// due.
-    fn queue_due_fetches(&mut self, now: Instant) {
+    pub(super) fn queue_due_fetches(&mut self, now: Instant) {
         for state in [self.pending_mix.as_mut(), self.mix.as_mut()]
             .into_iter()
             .flatten()
@@ -747,21 +791,16 @@ impl App {
     /// The loop could not spawn the fetches (no client): the Navidrome
     /// mixes end.
     pub fn mix_fetches_unsent(&mut self, now: Instant) {
-        let mut ended = false;
         if self
             .pending_mix
             .as_ref()
             .is_some_and(|s| s.fetches.is_some())
         {
             self.supersede_mix_requests(now);
-            ended = true;
+            self.set_status(NO_SERVER, now);
         }
         if self.mix.as_ref().is_some_and(|s| s.fetches.is_some()) {
-            self.end_mix(now);
-            ended = true;
-        }
-        if ended {
-            self.set_status(NO_SERVER, now);
+            self.end_mix_with(NO_SERVER, now);
         }
     }
 
@@ -840,10 +879,11 @@ impl App {
         match finished {
             Finished::Stale => return Vec::new(),
             Finished::OtherServer { .. } => {
-                self.end_mix(now);
-                self.set_status(OTHER_SERVER, now);
+                self.end_mix_with(OTHER_SERVER, now);
                 return Vec::new();
             }
+            // Autoplay says so itself once it is decided (`check_autoplay`).
+            Finished::NoSongs { .. } if state.active.is_autoplay() => {}
             Finished::NoSongs { index } => {
                 let text = mix::no_songs_message(state.active.mix().ingredients.get(index));
                 if let Some(text) = text {
@@ -881,8 +921,7 @@ impl App {
             self.set_status(text, now);
         }
         if let Some(text) = self.mix.as_ref().and_then(|s| self.off_server(s)) {
-            self.end_mix(now);
-            self.set_status(text, now);
+            self.end_mix_with(text, now);
         }
     }
 
@@ -907,31 +946,66 @@ impl App {
         if self.player.queue().is_empty() {
             return;
         }
-        let fetches = match &mix.source {
-            MixSource::Local => None,
-            MixSource::Navidrome { .. } => {
-                let Some(client) = &self.navidrome else {
-                    tracing::info!("saved mix not resumed: no Navidrome server");
-                    return;
-                };
-                match MixFetches::new(&mix, client) {
-                    Ok(fetches) => Some(fetches),
-                    Err(ResolveError::OtherServer) => {
-                        tracing::info!("saved mix not resumed: another server");
-                        return;
-                    }
-                    Err(error) => {
-                        tracing::warn!(%error, "saved mix not resumed");
-                        return;
-                    }
-                }
-            }
+        let Some(fetches) = self.restored_fetches(&mix) else {
+            return;
         };
         // Pools are resolved when the first top-up needs them (a local
         // mix: once the library has songs; Navidrome: fetched now).
         let picker = Picker::new(mix.ingredients.len());
         let mut active = ActiveMix::new(mix, saved, picker, &self.player);
         active.adopt(&self.player);
+        self.restored_state(active, fetches, now);
+    }
+
+    /// The autoplay mix saved with the restored session; after
+    /// [`App::restore_session`] (which restored the seed, adopting the
+    /// queue). It continues the restored queue, its pools still to come (a
+    /// local mix's set by the next check from the library, a Navidrome
+    /// mix's fetched now). With the seed it holds back the seed's tracks
+    /// and decides again. Nothing without a queue, or for a Navidrome mix
+    /// without this server.
+    pub fn restore_autoplay_mix(&mut self, mix: Option<Mix>, now: Instant) {
+        let Some(mix) = mix else {
+            return;
+        };
+        if self.player.queue().is_empty() {
+            return;
+        }
+        let Some(fetches) = self.restored_fetches(&mix) else {
+            return;
+        };
+        let picker = Picker::new(mix.ingredients.len());
+        let active = ActiveMix::continuing(mix, picker, self.autoplay_seed.as_ref(), &self.player);
+        self.restored_state(active, fetches, now);
+    }
+
+    /// A restored mix's fetches: `Some(None)` for a local mix, `None` for
+    /// a Navidrome mix that cannot resume (no server, or another).
+    fn restored_fetches(&self, mix: &Mix) -> Option<Option<MixFetches>> {
+        match &mix.source {
+            MixSource::Local => Some(None),
+            MixSource::Navidrome { .. } => {
+                let Some(client) = &self.navidrome else {
+                    tracing::info!("saved mix not resumed: no Navidrome server");
+                    return None;
+                };
+                match MixFetches::new(mix, client) {
+                    Ok(fetches) => Some(Some(fetches)),
+                    Err(ResolveError::OtherServer) => {
+                        tracing::info!("saved mix not resumed: another server");
+                        None
+                    }
+                    Err(error) => {
+                        tracing::warn!(%error, "saved mix not resumed");
+                        None
+                    }
+                }
+            }
+        }
+    }
+
+    /// Makes `active` (restored with the session) the mix that plays.
+    fn restored_state(&mut self, active: ActiveMix, fetches: Option<MixFetches>, now: Instant) {
         self.mix = Some(MixState {
             tag: self.next_mix_tag(),
             active,

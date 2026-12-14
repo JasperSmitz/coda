@@ -13,6 +13,7 @@ They share the config file and the Navidrome password in the OS keychain; each k
 ## Features
 - **Play in context.** Enter plays an album or playlist from the selected track. `s` plays it shuffled, and that includes all of an artist's tracks, a local genre's tracks (up to the queue cap) or up to 500 random songs of a Navidrome genre. "Shuffle all" plays your whole library.
 - **Mixes:** endless, balanced shuffles of genres, artists and albums. Play the mixes saved in Coda's desktop app, or mark rows with `m` and press `M` for a quick mix. See [Mixes](docs/USAGE.md#mixes).
+- **Autoplay:** `u` turns it on. When an album or artist you played runs out, the queue goes on with more of the same artist, or of the same genres. See [Autoplay](docs/USAGE.md#autoplay).
 - **Local library:** browse by playlists (`.m3u`/`.m3u8`), folders, artists, albums or genres. The scan runs in the background.
 - **Navidrome:**
   - browse playlists, artists, albums (six sort orders) and genres;
@@ -21,7 +22,7 @@ They share the config file and the Navidrome password in the OS keychain; each k
   - create, rename, reorder and delete your playlists.
 - **Setup:** a first run in the terminal, with the password stored in the macOS Keychain or the Linux Secret Service. You can connect or change Navidrome later without restarting.
 - **Gapless playback:** consecutive tracks play without a pause, local files and Navidrome streams alike (the next stream is fetched ahead).
-- **Session:** the queue, volume, repeat mode and visualizer are restored at the next launch.
+- **Session:** the queue, volume, repeat mode, autoplay and visualizer are restored at the next launch.
 - **Visualizer:** an optional spectrum and level meter, in step with what you hear.
 - **Cover art:** the cover of the track you hear, in the now-playing bar: a real image in Ghostty and Kitty, colour blocks in other terminals. From the file's tags or its folder, or from Navidrome (cached on disk). See [Cover art](docs/USAGE.md#cover-art).
 - **Now playing screen:** `f` swaps the lists for the cover with the title, the timeline and the visualizer beside it (or below it in narrow windows). See [Now playing screen](docs/USAGE.md#now-playing-screen).
@@ -133,6 +134,7 @@ Press `?` in Coda for the full list.
 | `,` `.` | seek 5 s back / forward |
 | `+` `-` | volume |
 | `r` | repeat: off, all, one |
+| `u` | autoplay: off, artist, genre |
 | `v` | visualizer |
 | `f` | Now playing screen (`f` or `Esc` goes back) |
 | `1` `2` | local / Navidrome library (from the Now playing screen too) |
@@ -171,7 +173,7 @@ cover_art = true           # cover art in the bar and on the Now playing screen 
 
 | File | Where |
 |---|---|
-| Session (queue, volume, repeat, visualizer) | `$XDG_STATE_HOME/coda/state.json` |
+| Session (queue, volume, repeat, autoplay, visualizer) | `$XDG_STATE_HOME/coda/state.json` |
 | Log | `$XDG_STATE_HOME/coda/coda.log` |
 | Navidrome covers (about 100 MB at most: 50 MB for the bar's, 50 MB for the Now playing screen's in `large/`; safe to delete) | `$XDG_CACHE_HOME/coda/covers/` |
 

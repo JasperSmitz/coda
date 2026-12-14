@@ -92,7 +92,7 @@ The keys:
   - It shows frequency bands and a left/right level meter in the now-playing bar while a track plays.
   - It needs a terminal of at least 20x16.
   - From 42 columns wide, the bars spread across the width.
-- **The session file:** the queue, volume, repeat mode and visualizer setting are saved in `state.json` and restored at the next launch.
+- **The session file:** the queue, volume, repeat mode, autoplay (the setting, and what it will continue) and visualizer setting are saved in `state.json` and restored at the next launch.
 
 ## Cover art
 The cover of the track you hear is shown at the left of the now-playing bar. It changes when the next track is heard, so with gapless playback it switches at the join, not when the next track is opened. While the next track's cover loads, the previous one stays (at most a second), so the tracks of an album show their cover without a blink.
@@ -138,7 +138,7 @@ The keys on the screen:
 | Key | What it does |
 |---|---|
 | `f` / `Esc` | back to the library and queue |
-| `Space` `<` `>` `,` `.` `+` `-` `r` `v` | as everywhere: pause, previous / next, seek, volume, repeat, visualizer |
+| `Space` `<` `>` `,` `.` `+` `-` `r` `u` `v` | as everywhere: pause, previous / next, seek, volume, repeat, autoplay, visualizer |
 | `?` / `O` / `q` | help / settings / quit (`Esc` closes help first) |
 | `1` `2` | back to the library, showing local / Navidrome |
 
@@ -204,3 +204,12 @@ An empty name cancels.
 - **A failed multi-request change:** if a change needed several requests and failed part-way, the status line says how much was done.
 - **Quitting during a save:** while a change is being saved, the first `q` only warns. Quitting then waits up to 5 seconds for the save, and changes not yet started are dropped.
 - **Queue and playlists are separate:** editing the queue never changes a playlist, and editing a playlist never changes the queue.
+
+## Autoplay
+Autoplay keeps the music going after an album or artist you played: when it runs out, Coda adds songs from a mix made from what just played, and from then on that mix tops up like any other.
+- **`u`** cycles the setting: **Off** (the default), **Artist** (more songs by the same artist) and **Genre** (songs of every genre of what played, taking turns). The status line says what it is now; the player bar shows `Autoplay artist` or `Autoplay genre` next to the repeat mode while it is on. The setting is kept with the session.
+- **What it continues:** playing an album or an artist, in either library: Enter on an album, or on a track in an album's list; `s` on an album or an artist. Playlists, folders, genres, Shuffle all, mixes and search results' songs do not start it, and neither do songs added with `a` or `A`. You can turn it on in the middle of an album: it still continues that album.
+- **When it starts:** at the last song in the queue (songs you added after the album play first), only with repeat off (repeat all and repeat one win), when no mix is playing or loading, and once the local scan has finished. The songs are added straight away, so the next one follows without a pause. The same source is used: a local album continues with local songs, a Navidrome album with songs from the same server.
+- **While it plays** the status bar shows the mix's name as it is, `Autoplay: <artist>` or `Autoplay: <genres>`. The album or artist that just played waits until the other songs have had their turn.
+- **Nothing else to play:** in Artist mode, an artist with no other songs continues with the genres instead. When those find nothing either, the status line says "Autoplay found no other songs" and playback stops at the end as usual; it does not try again for that album. If the Navidrome server could not be reached, it says "Autoplay couldn't reach the server" (it tries again after a restart).
+- **It stops** like any mix, when something replaces or clears the queue, and when you switch autoplay off (the songs it added stay). Switching between Artist and Genre lets a running autoplay go on; the new setting applies next time. Connecting to another Navidrome account, or disconnecting, ends a Navidrome autoplay with "Autoplay stopped: …".

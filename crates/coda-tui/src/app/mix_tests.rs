@@ -421,7 +421,7 @@ fn the_session_mix_is_read_again_from_the_file() {
     let (_dir, path) = mixes_file(&[]);
     let resumed = |m: Option<(Mix, bool)>| RestoredMix {
         mix: m,
-        notice: None,
+        ..RestoredMix::default()
     };
     assert_eq!(
         restore_saved_mix(Some(SessionMix::Quick(mix.clone())), None),
@@ -436,10 +436,18 @@ fn the_session_mix_is_read_again_from_the_file() {
     store::add(&path, mix.clone()).unwrap();
     assert_eq!(
         restore_saved_mix(saved.clone(), Some(&path)),
-        resumed(Some((mix, true)))
+        resumed(Some((mix.clone(), true)))
     );
     assert_eq!(restore_saved_mix(saved.clone(), None), resumed(None));
     assert_eq!(restore_saved_mix(None, Some(&path)), resumed(None));
+    // An autoplay mix's recipe comes back as it was saved.
+    assert_eq!(
+        restore_saved_mix(Some(SessionMix::Autoplay(mix.clone())), Some(&path)),
+        RestoredMix {
+            autoplay: Some(mix.clone()),
+            ..RestoredMix::default()
+        }
+    );
     // A file that cannot be read is set aside, and the startup status
     // says so and where it was kept.
     std::fs::write(&path, "not json").unwrap();
